@@ -615,20 +615,25 @@ impl LanFlowApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.label(RichText::new(&p.name).strong().size(13.0));
-                                let st = if !p.enabled {
-                                    "Paused".to_string()
+                                let (st, st_color) = if !p.enabled {
+                                    ("Paused".to_string(), TEXT_MUTED)
                                 } else if let Some(c) = conn {
-                                    format!(
-                                        "Connected ({}) · {}",
-                                        p.edge,
-                                        c.rtt_ms
-                                            .map(|ms| format!("{ms:.1} ms"))
-                                            .unwrap_or_else(|| "Ready".into())
+                                    (
+                                        format!(
+                                            "Connected ({}) · {}",
+                                            p.edge,
+                                            c.rtt_ms
+                                                .map(|ms| format!("{ms:.1} ms"))
+                                                .unwrap_or_else(|| "Ready".into())
+                                        ),
+                                        ACCENT_GREEN,
                                     )
+                                } else if let Some(err) = snap.peer_errors.get(&p.id) {
+                                    (err.clone(), ACCENT_AMBER)
                                 } else {
-                                    format!("Waiting for {}...", p.host)
+                                    (format!("Connecting to {}...", p.host), TEXT_MUTED)
                                 };
-                                ui.label(RichText::new(st).size(11.0).color(TEXT_MUTED));
+                                ui.label(RichText::new(st).size(11.0).color(st_color));
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -864,8 +869,10 @@ impl LanFlowApp {
 
 impl eframe::App for LanFlowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Low idle wake frequency keeps background CPU/GPU footprint tiny.
-        ctx.request_repaint_after(Duration::from_millis(350));
+        // Only schedule periodic refreshes when not minimized to keep idle footprint minimal.
+        if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         let snap = self.engine.snapshot.lock().unwrap().clone();
 
@@ -932,6 +939,10 @@ pub fn run_gui(engine: EngineHandle) -> Result<(), eframe::Error> {
 
     let options = eframe::NativeOptions {
         viewport,
+        // Disable EGL VSync on Linux Wayland so off-workspace/occluded windows
+        // never block inside eglSwapBuffers waiting for compositor frame callbacks
+        // (prevents Hyprland "Application Not Responding" dialogs).
+        vsync: !cfg!(target_os = "linux"),
         ..Default::default()
     };
     eframe::run_native(

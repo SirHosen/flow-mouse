@@ -31,6 +31,10 @@ pub enum NetEvent {
         reason: String,
     },
     PeerRttUpdated,
+    PeerDialStatus {
+        peer_id: u32,
+        error: Option<String>,
+    },
     Message {
         instance_id: String,
         msg: WireMessage,
@@ -253,9 +257,13 @@ impl NetworkManager {
 
                     let resolved = resolve_host_smart(&peer.host, peer.port).await;
                     if resolved.is_empty() {
-                        let msg = format!("Cannot resolve host '{}'", peer.host);
+                        let msg = format!("Hostname '{}' not found — try IP directly", peer.host);
                         if last_error_by_peer.get(&peer.id) != Some(&msg) {
                             last_error_by_peer.insert(peer.id, msg.clone());
+                            let _ = mgr.event_tx.send(NetEvent::PeerDialStatus {
+                                peer_id: peer.id,
+                                error: Some(msg.clone()),
+                            });
                             let _ = mgr.event_tx.send(NetEvent::Log(msg));
                         }
                         continue;
@@ -263,7 +271,12 @@ impl NetworkManager {
 
                     let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
                     if mgr.is_connected_to_host(&peer, &ips) {
-                        last_error_by_peer.remove(&peer.id);
+                        if last_error_by_peer.remove(&peer.id).is_some() {
+                            let _ = mgr.event_tx.send(NetEvent::PeerDialStatus {
+                                peer_id: peer.id,
+                                error: None,
+                            });
+                        }
                         continue;
                     }
 
@@ -272,61 +285,112 @@ impl NetworkManager {
                     let in_flight_c = in_flight.clone();
                     let peer_id = peer.id;
                     let peer_name = peer.name.clone();
+                    let peer_port = peer.port;
                     tokio::spawn(async move {
                         let mut connected = false;
+                        let mut last_err: Option<String> = None;
                         for sock_addr in resolved {
-                            if let Ok(Ok(stream)) = tokio::time::timeout(
+                            match tokio::time::timeout(
                                 Duration::from_secs(3),
                                 TcpStream::connect(sock_addr),
                             )
                             .await
                             {
-                                let _ = stream.set_nodelay(true);
-                                let secret = mgr_c.secret.lock().unwrap().clone();
-                                let local_info = mgr_c.local_info.lock().unwrap().clone();
-                                match tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    client_handshake(
-                                        stream,
-                                        StreamKind::Input,
-                                        &secret,
-                                        local_info.clone(),
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(Ok((peer_info, reader, writer))) => {
-                                        if peer_info.instance_id == local_info.instance_id {
+                                Ok(Ok(stream)) => {
+                                    let _ = stream.set_nodelay(true);
+                                    let secret = mgr_c.secret.lock().unwrap().clone();
+                                    let local_info = mgr_c.local_info.lock().unwrap().clone();
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        client_handshake(
+                                            stream,
+                                            StreamKind::Input,
+                                            &secret,
+                                            local_info.clone(),
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok((peer_info, reader, writer))) => {
+                                            if peer_info.instance_id == local_info.instance_id {
+                                                last_err = Some("Cannot connect to this same PC".into());
+                                                break;
+                                            }
+                                            connected = true;
+                                            let _ = mgr_c.event_tx.send(NetEvent::PeerDialStatus {
+                                                peer_id,
+                                                error: None,
+                                            });
+                                            // Spawn dedicated clipboard stream in background
+                                            let mgr_clip = mgr_c.clone();
+                                            let clip_addr = sock_addr;
+                                            tokio::spawn(async move {
+                                                mgr_clip.dial_clipboard_stream(clip_addr).await;
+                                            });
+                                            // Run input session until disconnect
+                                            mgr_c
+                                                .register_input_session(
+                                                    peer_info,
+                                                    sock_addr.ip(),
+                                                    reader,
+                                                    writer,
+                                                )
+                                                .await;
                                             break;
                                         }
-                                        connected = true;
-                                        // Spawn dedicated clipboard stream in background
-                                        let mgr_clip = mgr_c.clone();
-                                        let clip_addr = sock_addr;
-                                        tokio::spawn(async move {
-                                            mgr_clip.dial_clipboard_stream(clip_addr).await;
-                                        });
-                                        // Run input session until disconnect
-                                        mgr_c
-                                            .register_input_session(
-                                                peer_info,
-                                                sock_addr.ip(),
-                                                reader,
-                                                writer,
-                                            )
-                                            .await;
-                                        break;
+                                        Ok(Err(e)) => {
+                                            let reason = if e.kind()
+                                                == std::io::ErrorKind::PermissionDenied
+                                            {
+                                                "Wrong Pairing Key — check Settings on both PCs"
+                                                    .to_string()
+                                            } else {
+                                                format!("Handshake failed: {e}")
+                                            };
+                                            last_err = Some(reason.clone());
+                                            let _ = mgr_c.event_tx.send(NetEvent::Log(format!(
+                                                "Handshake with {peer_name} ({sock_addr}) failed: {e}"
+                                            )));
+                                        }
+                                        Err(_) => {
+                                            last_err = Some(
+                                                "Handshake timed out — check LAN Flow version"
+                                                    .into(),
+                                            );
+                                        }
                                     }
-                                    Ok(Err(e)) => {
-                                        let _ = mgr_c.event_tx.send(NetEvent::Log(format!(
-                                            "Handshake with {peer_name} ({sock_addr}) failed: {e}"
-                                        )));
-                                    }
-                                    Err(_) => {}
+                                }
+                                Ok(Err(e)) => {
+                                    last_err = Some(match e.kind() {
+                                        std::io::ErrorKind::ConnectionRefused => format!(
+                                            "Not running on {} (or wrong IP)",
+                                            sock_addr.ip()
+                                        ),
+                                        std::io::ErrorKind::HostUnreachable
+                                        | std::io::ErrorKind::NetworkUnreachable => format!(
+                                            "{} unreachable — check same Wi-Fi",
+                                            sock_addr.ip()
+                                        ),
+                                        _ => format!("Connect error: {e}"),
+                                    });
+                                }
+                                Err(_) => {
+                                    last_err = Some(format!(
+                                        "No response from {} — check Wi-Fi or Firewall (port {})",
+                                        sock_addr.ip(),
+                                        peer_port
+                                    ));
                                 }
                             }
                         }
-                        let _ = connected;
+                        if !connected {
+                            if let Some(err) = last_err {
+                                let _ = mgr_c.event_tx.send(NetEvent::PeerDialStatus {
+                                    peer_id,
+                                    error: Some(err),
+                                });
+                            }
+                        }
                         in_flight_c.lock().unwrap().remove(&peer_id);
                     });
                 }

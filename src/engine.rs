@@ -53,6 +53,7 @@ pub struct UiSnapshot {
     pub connected: Vec<ConnectedPeerInfo>,
     pub discovered: Vec<DiscoveredPeer>,
     pub edge_links: HashMap<Edge, EdgeLink>,
+    pub peer_errors: HashMap<u32, String>,
     pub logs: VecDeque<(u64, String)>,
     pub next_log_seq: u64,
 }
@@ -124,6 +125,7 @@ pub fn spawn_engine(
         connected: Vec::new(),
         discovered: Vec::new(),
         edge_links: HashMap::new(),
+        peer_errors: HashMap::new(),
         logs: VecDeque::with_capacity(120),
         next_log_seq: 0,
     }));
@@ -450,6 +452,17 @@ pub fn spawn_engine(
                         NetEvent::PeerRttUpdated => {
                             refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
                         }
+                        NetEvent::PeerDialStatus { peer_id, error } => {
+                            let mut s = snap_ref.lock().unwrap();
+                            match error {
+                                Some(err) => {
+                                    s.peer_errors.insert(peer_id, err);
+                                }
+                                None => {
+                                    s.peer_errors.remove(&peer_id);
+                                }
+                            }
+                        }
                         NetEvent::Log(msg) => {
                             push_log(&snap_ref, msg);
                         }
@@ -601,6 +614,7 @@ pub fn spawn_engine(
                         }
                         UiAction::RemovePeer(id) => {
                             config.peers.retain(|p| p.id != id);
+                            snap_ref.lock().unwrap().peer_errors.remove(&id);
                             let _ = config.save_to(&config_path);
                             net.update_peers(config.peers.clone());
                             sync_barriers(&config, &net, &auto_edges, &platform);
