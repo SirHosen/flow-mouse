@@ -91,6 +91,11 @@ impl LanFlowApp {
             .inner_margin(Margin::same(14))
     }
 
+    fn status_dot(ui: &mut Ui, color: Color32, radius: f32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 2.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), radius, color);
+    }
+
     fn pill_badge(ui: &mut Ui, color: Color32, text: &str) {
         let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
         let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90);
@@ -101,8 +106,8 @@ impl LanFlowApp {
             .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("●").size(9.0).color(color));
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    Self::status_dot(ui, color, 4.0);
                     ui.label(RichText::new(text).size(12.0).strong().color(color));
                 });
             });
@@ -153,7 +158,7 @@ impl LanFlowApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let settings_label = if self.show_settings { "← Back" } else { "Settings" };
+                let settings_label = if self.show_settings { "Back" } else { "Settings" };
                 if ui
                     .add(
                         egui::Button::new(RichText::new(settings_label).size(12.0))
@@ -188,10 +193,10 @@ impl LanFlowApp {
                         }
                     }
                     KvmMode::Capturing { peer_name, .. } => {
-                        (ACCENT_CYAN, format!("→ {peer_name}"))
+                        (ACCENT_CYAN, format!("Controlling {peer_name}"))
                     }
                     KvmMode::Emulating { peer_name, .. } => {
-                        (ACCENT_PURPLE, format!("← {peer_name}"))
+                        (ACCENT_PURPLE, format!("From {peer_name}"))
                     }
                 };
                 Self::pill_badge(ui, color, &text);
@@ -209,7 +214,7 @@ impl LanFlowApp {
                     let hint = if snap.edge_links.is_empty() {
                         "Pick a device below to link"
                     } else {
-                        "Move cursor across the glowing edge ⇄"
+                        "Move cursor across the highlighted edge"
                     };
                     ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
                 });
@@ -367,9 +372,9 @@ impl LanFlowApp {
             );
             let status = if l.connected {
                 if let Some(ms) = l.rtt_ms {
-                    format!("⇄ {:.1} ms", ms)
+                    format!("2-Way · {:.1} ms", ms)
                 } else {
-                    "⇄ 2-Way Ready".to_string()
+                    "2-Way Ready".to_string()
                 }
             } else {
                 "Connecting...".to_string()
@@ -441,16 +446,16 @@ impl LanFlowApp {
                 Stroke::new(1.0_f32, stroke_col),
                 egui::StrokeKind::Inside,
             );
-            let arrow = match edge {
-                Edge::Left => "← Left",
-                Edge::Right => "Right →",
-                Edge::Top => "↑ Top",
-                Edge::Bottom => "↓ Bottom",
+            let label = match edge {
+                Edge::Left => "< Left",
+                Edge::Right => "Right >",
+                Edge::Top => "Top",
+                Edge::Bottom => "Bottom",
             };
             p.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                arrow,
+                label,
                 FontId::proportional(11.5),
                 if hovered { ACCENT_CYAN } else { TEXT_MUTED },
             );
@@ -529,7 +534,7 @@ impl LanFlowApp {
                                 Some((_, false)) => ACCENT_AMBER,
                                 None => ACCENT_CYAN,
                             };
-                            ui.label(RichText::new("●").size(10.0).color(dot));
+                            Self::status_dot(ui, dot, 4.5);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.label(RichText::new(&d.hostname).strong().size(13.0));
@@ -557,7 +562,7 @@ impl LanFlowApp {
                                     ui.add(btn.min_size(Vec2::new(62.0, 26.0))).clicked()
                                 };
 
-                                if mk_btn(ui, Edge::Right, "Right →") {
+                                if mk_btn(ui, Edge::Right, "Right >") {
                                     let _ = self.engine.action_tx.send(UiAction::QuickConnect {
                                         name: d.hostname.clone(),
                                         host: d.ip.to_string(),
@@ -565,7 +570,7 @@ impl LanFlowApp {
                                         edge: Edge::Right,
                                     });
                                 }
-                                if mk_btn(ui, Edge::Left, "← Left") {
+                                if mk_btn(ui, Edge::Left, "< Left") {
                                     let _ = self.engine.action_tx.send(UiAction::QuickConnect {
                                         name: d.hostname.clone(),
                                         host: d.ip.to_string(),
@@ -606,7 +611,7 @@ impl LanFlowApp {
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").size(10.0).color(dot));
+                            Self::status_dot(ui, dot, 4.5);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.label(RichText::new(&p.name).strong().size(13.0));
@@ -905,8 +910,8 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     if count <= max_chars {
         s.to_string()
     } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
+        let mut out: String = s.chars().take(max_chars.saturating_sub(2)).collect();
+        out.push_str("..");
         out
     }
 }

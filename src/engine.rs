@@ -535,7 +535,7 @@ pub fn spawn_engine(
                                             .map(|p| p.hostname)
                                             .unwrap_or_else(|| "Remote".into());
                                         let content = ClipboardContent::Text(text);
-                                        let status = format!("Synced {} ← {peer_name}", content.summary());
+                                        let status = format!("Synced {} from {peer_name}", content.summary());
                                         clipboard.send(ClipboardCommand::ApplyRemote(content));
                                         snap_ref.lock().unwrap().last_clipboard_activity = status.clone();
                                         push_log(&snap_ref, format!("Clipboard: {status}"));
@@ -550,7 +550,7 @@ pub fn spawn_engine(
                                             .map(|p| p.hostname)
                                             .unwrap_or_else(|| "Remote".into());
                                         let content = ClipboardContent::Png(bytes);
-                                        let status = format!("Synced {} ← {peer_name}", content.summary());
+                                        let status = format!("Synced {} from {peer_name}", content.summary());
                                         clipboard.send(ClipboardCommand::ApplyRemote(content));
                                         snap_ref.lock().unwrap().last_clipboard_activity = status.clone();
                                         push_log(&snap_ref, format!("Clipboard: {status}"));
