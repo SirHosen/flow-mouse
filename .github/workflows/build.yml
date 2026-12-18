@@ -1,0 +1,29 @@
+name: Build LAN Flow (Linux & Windows)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libgl1-mesa-dev
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lan-flow-linux-x86_64
+          path: target/release/lan-flow
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lan-flow-windows-x86_64
+          path: target/release/lan-flow.exe

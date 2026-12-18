@@ -1,0 +1,1291 @@
+use crate::config::Edge;
+use crate::keymap::{
+    is_emergency_release, KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
+    KEY_NUMLOCK, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT,
+};
+use crate::platform::{PlatformCommand, PlatformEvent, PlatformHandle};
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
+
+struct OutputInfo {
+    output: wl_output::WlOutput,
+    xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale: i32,
+}
+
+struct BarrierSurface {
+    surface: wl_surface::WlSurface,
+    layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    buffer: Option<wl_buffer::WlBuffer>,
+    width: u32,
+    height: u32,
+}
+
+struct ActiveCapture {
+    edge: Edge,
+    locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    shortcuts_inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
+}
+
+struct WaylandState {
+    event_tx: mpsc::UnboundedSender<PlatformEvent>,
+    start_time: Instant,
+
+    // Bound globals
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    relative_pointer_mgr: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    shortcuts_inhibit_mgr:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
+    virtual_pointer_mgr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    virtual_keyboard_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    xdg_output_mgr: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+
+    // Seat devices
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+
+    // Outputs
+    outputs: HashMap<ObjectId, OutputInfo>,
+    xdg_to_output: HashMap<ObjectId, ObjectId>,
+
+    // Barriers
+    active_edges: Vec<Edge>,
+    barriers: HashMap<Edge, BarrierSurface>,
+    surface_to_edge: HashMap<ObjectId, Edge>,
+
+    // Capture state
+    capture: Option<ActiveCapture>,
+    captured_keys: HashSet<u32>,
+    last_release_at: Instant,
+    scroll_v120: i32,
+    scroll_h120: i32,
+    scroll_v_cont: f64,
+    scroll_h_cont: f64,
+
+    // Emulation state
+    virtual_pointer: Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    keymap_bytes: Option<Vec<u8>>,
+    keymap_uploaded: bool,
+    emul_active: bool,
+    emul_entry_edge: Edge,
+    emul_started_at: Instant,
+    emul_x: f64,
+    emul_y: f64,
+    emul_pressed_keys: HashSet<u32>,
+    emul_pressed_buttons: HashSet<u32>,
+    emul_locked_mods: u32,
+}
+
+impl WaylandState {
+    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>) -> Self {
+        Self {
+            event_tx,
+            start_time: Instant::now(),
+            compositor: None,
+            shm: None,
+            seat: None,
+            layer_shell: None,
+            pointer_constraints: None,
+            relative_pointer_mgr: None,
+            shortcuts_inhibit_mgr: None,
+            virtual_pointer_mgr: None,
+            virtual_keyboard_mgr: None,
+            xdg_output_mgr: None,
+            pointer: None,
+            keyboard: None,
+            outputs: HashMap::new(),
+            xdg_to_output: HashMap::new(),
+            active_edges: Vec::new(),
+            barriers: HashMap::new(),
+            surface_to_edge: HashMap::new(),
+            capture: None,
+            captured_keys: HashSet::new(),
+            last_release_at: Instant::now() - Duration::from_secs(5),
+            scroll_v120: 0,
+            scroll_h120: 0,
+            scroll_v_cont: 0.0,
+            scroll_h_cont: 0.0,
+            virtual_pointer: None,
+            virtual_keyboard: None,
+            keymap_bytes: None,
+            keymap_uploaded: false,
+            emul_active: false,
+            emul_entry_edge: Edge::Left,
+            emul_started_at: Instant::now(),
+            emul_x: 0.0,
+            emul_y: 0.0,
+            emul_pressed_keys: HashSet::new(),
+            emul_pressed_buttons: HashSet::new(),
+            emul_locked_mods: 0,
+        }
+    }
+
+    fn time_ms(&self) -> u32 {
+        self.start_time.elapsed().as_millis() as u32
+    }
+
+    fn desktop_bounds(&self) -> (f64, f64, f64, f64) {
+        if self.outputs.is_empty() {
+            return (0.0, 0.0, 1920.0, 1080.0);
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for out in self.outputs.values() {
+            let w = out.width.max(1);
+            let h = out.height.max(1);
+            min_x = min_x.min(out.x);
+            min_y = min_y.min(out.y);
+            max_x = max_x.max(out.x + w);
+            max_y = max_y.max(out.y + h);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            (0.0, 0.0, 1920.0, 1080.0)
+        } else {
+            (min_x as f64, min_y as f64, max_x as f64, max_y as f64)
+        }
+    }
+
+    fn output_for_edge(&self, edge: Edge) -> Option<&wl_output::WlOutput> {
+        let best = match edge {
+            Edge::Left => self.outputs.values().min_by_key(|o| o.x),
+            Edge::Right => self.outputs.values().max_by_key(|o| o.x + o.width),
+            Edge::Top => self.outputs.values().min_by_key(|o| o.y),
+            Edge::Bottom => self.outputs.values().max_by_key(|o| o.y + o.height),
+        };
+        best.map(|o| &o.output)
+    }
+
+    fn ensure_virtual_devices(&mut self, qh: &QueueHandle<Self>) {
+        if self.virtual_pointer.is_none() {
+            if let Some(mgr) = &self.virtual_pointer_mgr {
+                let vp = mgr.create_virtual_pointer(self.seat.as_ref(), qh, ());
+                self.virtual_pointer = Some(vp);
+            }
+        }
+        if self.virtual_keyboard.is_none() {
+            if let (Some(mgr), Some(seat)) = (&self.virtual_keyboard_mgr, &self.seat) {
+                let vk = mgr.create_virtual_keyboard(seat, qh, ());
+                self.virtual_keyboard = Some(vk);
+                self.keymap_uploaded = false;
+            }
+        }
+        self.upload_keymap_if_ready();
+    }
+
+    fn upload_keymap_if_ready(&mut self) {
+        if self.keymap_uploaded {
+            return;
+        }
+        let (Some(vk), Some(bytes)) = (&self.virtual_keyboard, &self.keymap_bytes) else {
+            return;
+        };
+        if let Some(fd) = create_memfd_with_bytes("lan-flow-keymap", bytes) {
+            vk.keymap(
+                wl_keyboard::KeymapFormat::XkbV1.into(),
+                fd.as_fd(),
+                bytes.len() as u32,
+            );
+            self.keymap_uploaded = true;
+        }
+    }
+
+    fn rebuild_barriers(&mut self, qh: &QueueHandle<Self>) {
+        let wanted: HashSet<Edge> = self.active_edges.iter().copied().collect();
+
+        // Remove unneeded barriers
+        let to_remove: Vec<Edge> = self
+            .barriers
+            .keys()
+            .copied()
+            .filter(|e| !wanted.contains(e))
+            .collect();
+        for edge in to_remove {
+            if self.capture.as_ref().is_some_and(|c| c.edge == edge) {
+                self.release_capture(edge, false);
+            }
+            if let Some(b) = self.barriers.remove(&edge) {
+                self.surface_to_edge.remove(&b.surface.id());
+                if let Some(buf) = b.buffer {
+                    buf.destroy();
+                }
+                b.layer_surface.destroy();
+                b.surface.destroy();
+            }
+        }
+
+        // Create missing barriers
+        let (Some(compositor), Some(layer_shell)) =
+            (self.compositor.clone(), self.layer_shell.clone())
+        else {
+            return;
+        };
+
+        for edge in self.active_edges.clone() {
+            if self.barriers.contains_key(&edge) {
+                continue;
+            }
+            let surface = compositor.create_surface(qh, ());
+            let output = self.output_for_edge(edge);
+            let layer_surface = layer_shell.get_layer_surface(
+                &surface,
+                output,
+                zwlr_layer_shell_v1::Layer::Overlay,
+                format!("lan-flow-edge-{}", edge.label().to_lowercase()),
+                qh,
+                edge,
+            );
+
+            let (anchor, w, h) = match edge {
+                Edge::Left => (
+                    zwlr_layer_surface_v1::Anchor::Left
+                        | zwlr_layer_surface_v1::Anchor::Top
+                        | zwlr_layer_surface_v1::Anchor::Bottom,
+                    1,
+                    0,
+                ),
+                Edge::Right => (
+                    zwlr_layer_surface_v1::Anchor::Right
+                        | zwlr_layer_surface_v1::Anchor::Top
+                        | zwlr_layer_surface_v1::Anchor::Bottom,
+                    1,
+                    0,
+                ),
+                Edge::Top => (
+                    zwlr_layer_surface_v1::Anchor::Top
+                        | zwlr_layer_surface_v1::Anchor::Left
+                        | zwlr_layer_surface_v1::Anchor::Right,
+                    0,
+                    1,
+                ),
+                Edge::Bottom => (
+                    zwlr_layer_surface_v1::Anchor::Bottom
+                        | zwlr_layer_surface_v1::Anchor::Left
+                        | zwlr_layer_surface_v1::Anchor::Right,
+                    0,
+                    1,
+                ),
+            };
+
+            layer_surface.set_anchor(anchor);
+            layer_surface.set_size(w, h);
+            layer_surface.set_exclusive_zone(-1);
+            layer_surface
+                .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+            surface.set_input_region(None);
+            surface.commit();
+
+            let sid = surface.id();
+            self.surface_to_edge.insert(sid, edge);
+            self.barriers.insert(
+                edge,
+                BarrierSurface {
+                    surface,
+                    layer_surface,
+                    buffer: None,
+                    width: w.max(1),
+                    height: h.max(1),
+                },
+            );
+        }
+    }
+
+    fn start_capture(
+        &mut self,
+        edge: Edge,
+        pos: f32,
+        enter_serial: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.capture.is_some() {
+            return;
+        }
+        let (Some(pointer), Some(barrier)) = (self.pointer.clone(), self.barriers.get(&edge)) else {
+            return;
+        };
+
+        // Hide cursor while captured
+        pointer.set_cursor(enter_serial, None, 0, 0);
+
+        // Grab keyboard focus exclusively on the edge barrier surface
+        barrier
+            .layer_surface
+            .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        barrier.surface.commit();
+
+        let locked_pointer = self.pointer_constraints.as_ref().map(|pc| {
+            pc.lock_pointer(
+                &barrier.surface,
+                &pointer,
+                None,
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                qh,
+                (),
+            )
+        });
+
+        let relative_pointer = self
+            .relative_pointer_mgr
+            .as_ref()
+            .map(|rpm| rpm.get_relative_pointer(&pointer, qh, ()));
+
+        let shortcuts_inhibitor =
+            if let (Some(mgr), Some(seat)) = (&self.shortcuts_inhibit_mgr, &self.seat) {
+                Some(mgr.inhibit_shortcuts(&barrier.surface, seat, qh, ()))
+            } else {
+                None
+            };
+
+        self.captured_keys.clear();
+        self.scroll_v120 = 0;
+        self.scroll_h120 = 0;
+        self.scroll_v_cont = 0.0;
+        self.scroll_h_cont = 0.0;
+        self.capture = Some(ActiveCapture {
+            edge,
+            locked_pointer,
+            relative_pointer,
+            shortcuts_inhibitor,
+        });
+
+        let _ = self
+            .event_tx
+            .send(PlatformEvent::CaptureStarted { edge, pos });
+    }
+
+    fn release_capture(&mut self, edge: Edge, nudge: bool) {
+        if let Some(cap) = self.capture.take() {
+            if let Some(lp) = cap.locked_pointer {
+                lp.destroy();
+            }
+            if let Some(rp) = cap.relative_pointer {
+                rp.destroy();
+            }
+            if let Some(si) = cap.shortcuts_inhibitor {
+                si.destroy();
+            }
+            if let Some(barrier) = self.barriers.get(&cap.edge) {
+                barrier
+                    .layer_surface
+                    .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+                barrier.surface.commit();
+            }
+            self.captured_keys.clear();
+            self.last_release_at = Instant::now();
+
+            // Nudge cursor gently inward so it leaves the 1px edge barrier cleanly.
+            if nudge {
+                if let Some(vp) = &self.virtual_pointer {
+                    let (dx, dy) = match edge {
+                        Edge::Left => (14.0, 0.0),
+                        Edge::Right => (-14.0, 0.0),
+                        Edge::Top => (0.0, 14.0),
+                        Edge::Bottom => (0.0, -14.0),
+                    };
+                    let t = self.time_ms();
+                    vp.motion(t, dx, dy);
+                    vp.frame();
+                }
+            }
+        }
+    }
+
+    fn begin_emulation(&mut self, entry_edge: Edge, pos: f32, qh: &QueueHandle<Self>) {
+        self.ensure_virtual_devices(qh);
+        let (min_x, min_y, max_x, max_y) = self.desktop_bounds();
+        let w = (max_x - min_x).max(1.0);
+        let h = (max_y - min_y).max(1.0);
+        let p = (pos.clamp(0.0, 1.0)) as f64;
+
+        let (x, y) = match entry_edge {
+            Edge::Left => (min_x + 4.0, min_y + p * h),
+            Edge::Right => (max_x - 4.0, min_y + p * h),
+            Edge::Top => (min_x + p * w, min_y + 4.0),
+            Edge::Bottom => (min_x + p * w, max_y - 4.0),
+        };
+
+        self.emul_active = true;
+        self.emul_entry_edge = entry_edge;
+        self.emul_started_at = Instant::now();
+        self.emul_x = x;
+        self.emul_y = y;
+
+        if let Some(vp) = &self.virtual_pointer {
+            let t = self.time_ms();
+            let abs_x = ((x - min_x).clamp(0.0, w)) as u32;
+            let abs_y = ((y - min_y).clamp(0.0, h)) as u32;
+            vp.motion_absolute(t, abs_x, abs_y, w as u32, h as u32);
+            vp.frame();
+        }
+    }
+
+    fn end_emulation(&mut self) {
+        self.emul_active = false;
+        self.release_all_emulated();
+    }
+
+    fn emulate_mouse_move(&mut self, dx: f64, dy: f64) {
+        if let Some(vp) = &self.virtual_pointer {
+            let t = self.time_ms();
+            vp.motion(t, dx, dy);
+            vp.frame();
+        }
+
+        if !self.emul_active {
+            return;
+        }
+
+        let (min_x, min_y, max_x, max_y) = self.desktop_bounds();
+        let next_x = self.emul_x + dx;
+        let next_y = self.emul_y + dy;
+
+        if self.emul_started_at.elapsed() >= Duration::from_millis(160) {
+            let crossed = match self.emul_entry_edge {
+                Edge::Left => next_x < min_x - 2.0 && dx < 0.0,
+                Edge::Right => next_x > max_x + 2.0 && dx > 0.0,
+                Edge::Top => next_y < min_y - 2.0 && dy < 0.0,
+                Edge::Bottom => next_y > max_y + 2.0 && dy > 0.0,
+            };
+            if crossed {
+                let w = (max_x - min_x).max(1.0);
+                let h = (max_y - min_y).max(1.0);
+                let pos = match self.emul_entry_edge {
+                    Edge::Left | Edge::Right => ((self.emul_y - min_y) / h).clamp(0.0, 1.0) as f32,
+                    Edge::Top | Edge::Bottom => ((self.emul_x - min_x) / w).clamp(0.0, 1.0) as f32,
+                };
+                self.emul_active = false;
+                self.release_all_emulated();
+                let _ = self
+                    .event_tx
+                    .send(PlatformEvent::EmulationEdgeLeave { pos });
+                return;
+            }
+        }
+
+        self.emul_x = next_x.clamp(min_x, max_x);
+        self.emul_y = next_y.clamp(min_y, max_y);
+    }
+
+    fn emulate_mouse_button(&mut self, button: u32, pressed: bool) {
+        if pressed {
+            self.emul_pressed_buttons.insert(button);
+        } else {
+            self.emul_pressed_buttons.remove(&button);
+        }
+        if let Some(vp) = &self.virtual_pointer {
+            let t = self.time_ms();
+            let state = if pressed {
+                wl_pointer::ButtonState::Pressed
+            } else {
+                wl_pointer::ButtonState::Released
+            };
+            vp.button(t, button, state);
+            vp.frame();
+        }
+    }
+
+    fn emulate_mouse_scroll(&mut self, dx: f64, dy: f64) {
+        if let Some(vp) = &self.virtual_pointer {
+            let t = self.time_ms();
+            vp.axis_source(wl_pointer::AxisSource::Wheel);
+            if dy.abs() > 0.001 {
+                let val = dy * 15.0;
+                let steps = if dy.abs() >= 0.5 {
+                    dy.round() as i32
+                } else if dy > 0.0 {
+                    1
+                } else {
+                    -1
+                };
+                vp.axis_discrete(t, wl_pointer::Axis::VerticalScroll, val, steps);
+            }
+            if dx.abs() > 0.001 {
+                let val = dx * 15.0;
+                let steps = if dx.abs() >= 0.5 {
+                    dx.round() as i32
+                } else if dx > 0.0 {
+                    1
+                } else {
+                    -1
+                };
+                vp.axis_discrete(t, wl_pointer::Axis::HorizontalScroll, val, steps);
+            }
+            vp.frame();
+        }
+    }
+
+    fn compute_depressed_mods(&self) -> u32 {
+        let mut m = 0u32;
+        if self.emul_pressed_keys.contains(&KEY_LEFTSHIFT)
+            || self.emul_pressed_keys.contains(&KEY_RIGHTSHIFT)
+        {
+            m |= 0x01; // Shift
+        }
+        if self.emul_pressed_keys.contains(&KEY_LEFTCTRL)
+            || self.emul_pressed_keys.contains(&KEY_RIGHTCTRL)
+        {
+            m |= 0x04; // Control
+        }
+        if self.emul_pressed_keys.contains(&KEY_LEFTALT)
+            || self.emul_pressed_keys.contains(&KEY_RIGHTALT)
+        {
+            m |= 0x08; // Mod1 / Alt
+        }
+        if self.emul_pressed_keys.contains(&KEY_LEFTMETA)
+            || self.emul_pressed_keys.contains(&KEY_RIGHTMETA)
+        {
+            m |= 0x40; // Mod4 / Super
+        }
+        m
+    }
+
+    fn emulate_key(&mut self, evdev: u32, pressed: bool, qh: &QueueHandle<Self>) {
+        self.ensure_virtual_devices(qh);
+        if pressed {
+            self.emul_pressed_keys.insert(evdev);
+            if evdev == KEY_CAPSLOCK {
+                self.emul_locked_mods ^= 0x02;
+            } else if evdev == KEY_NUMLOCK {
+                self.emul_locked_mods ^= 0x10;
+            }
+        } else {
+            self.emul_pressed_keys.remove(&evdev);
+        }
+
+        let depressed = self.compute_depressed_mods();
+        if let Some(vk) = &self.virtual_keyboard {
+            let t = self.time_ms();
+            vk.key(t, evdev, if pressed { 1 } else { 0 });
+            vk.modifiers(depressed, 0, self.emul_locked_mods, 0);
+        }
+    }
+
+    fn release_all_emulated(&mut self) {
+        let t = self.time_ms();
+        if let Some(vp) = &self.virtual_pointer {
+            let buttons: Vec<u32> = self.emul_pressed_buttons.drain().collect();
+            if !buttons.is_empty() {
+                for b in buttons {
+                    vp.button(t, b, wl_pointer::ButtonState::Released);
+                }
+                vp.frame();
+            }
+        } else {
+            self.emul_pressed_buttons.clear();
+        }
+
+        if let Some(vk) = &self.virtual_keyboard {
+            let keys: Vec<u32> = self.emul_pressed_keys.drain().collect();
+            for k in keys {
+                vk.key(t, k, 0);
+            }
+            vk.modifiers(0, 0, self.emul_locked_mods, 0);
+        } else {
+            self.emul_pressed_keys.clear();
+        }
+    }
+}
+
+fn create_memfd_with_bytes(name: &str, data: &[u8]) -> Option<OwnedFd> {
+    let cname = CString::new(name).ok()?;
+    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = unsafe {
+            libc::write(
+                owned.as_raw_fd(),
+                data[written..].as_ptr() as *const libc::c_void,
+                data.len() - written,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        written += n as usize;
+    }
+    unsafe {
+        libc::lseek(owned.as_raw_fd(), 0, libc::SEEK_SET);
+    }
+    Some(owned)
+}
+
+fn create_transparent_buffer(
+    shm: &wl_shm::WlShm,
+    width: u32,
+    height: u32,
+    qh: &QueueHandle<WaylandState>,
+) -> Option<wl_buffer::WlBuffer> {
+    let w = width.max(1) as i32;
+    let h = height.max(1) as i32;
+    let stride = w * 4;
+    let size = (stride * h) as usize;
+    let zeros = vec![0u8; size];
+    let fd = create_memfd_with_bytes("lan-flow-barrier", &zeros)?;
+    let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    Some(buffer)
+}
+
+// --- Wayland Dispatch implementations ---
+
+delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_shm::WlShm);
+delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
+delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
+delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandState: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(WaylandState: ignore zwp_locked_pointer_v1::ZwpLockedPointerV1);
+delegate_noop!(WaylandState: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+delegate_noop!(WaylandState: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WaylandState: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
+delegate_noop!(WaylandState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(WaylandState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(WaylandState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(WaylandState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+delegate_noop!(WaylandState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_seat" => {
+                    if state.seat.is_none() {
+                        state.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                    }
+                }
+                "wl_output" => {
+                    let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, ());
+                    let oid = output.id();
+                    let xdg = state.xdg_output_mgr.as_ref().map(|mgr| {
+                        let xo = mgr.get_xdg_output(&output, qh, oid.clone());
+                        state.xdg_to_output.insert(xo.id(), oid.clone());
+                        xo
+                    });
+                    state.outputs.insert(
+                        oid,
+                        OutputInfo {
+                            output,
+                            xdg_output: xdg,
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                            scale: 1,
+                        },
+                    );
+                }
+                "zxdg_output_manager_v1" => {
+                    let mgr: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+                        registry.bind(name, version.min(3), qh, ());
+                    for (oid, info) in state.outputs.iter_mut() {
+                        if info.xdg_output.is_none() {
+                            let xo = mgr.get_xdg_output(&info.output, qh, oid.clone());
+                            state.xdg_to_output.insert(xo.id(), oid.clone());
+                            info.xdg_output = Some(xo);
+                        }
+                    }
+                    state.xdg_output_mgr = Some(mgr);
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_relative_pointer_manager_v1" => {
+                    state.relative_pointer_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    state.shortcuts_inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_virtual_pointer_manager_v1" => {
+                    state.virtual_pointer_mgr = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" => {
+                    state.virtual_keyboard_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(&output.id()) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                if info.xdg_output.is_none() {
+                    info.x = x;
+                    info.y = y;
+                }
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                if let WEnum::Value(f) = flags {
+                    if f.contains(wl_output::Mode::Current) && info.xdg_output.is_none() {
+                        info.width = width / info.scale.max(1);
+                        info.height = height / info.scale.max(1);
+                    }
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                info.scale = factor.max(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        output_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(output_id) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                info.x = x;
+                info.y = y;
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                info.width = width;
+                info.height = height;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, Edge> for WaylandState {
+    fn event(
+        state: &mut Self,
+        layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        edge: &Edge,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer_surface.ack_configure(serial);
+                let w = width.max(1);
+                let h = height.max(1);
+                let shm = state.shm.clone();
+                if let Some(barrier) = state.barriers.get_mut(edge) {
+                    barrier.width = w;
+                    barrier.height = h;
+                    if let Some(shm) = shm {
+                        if let Some(buf) = create_transparent_buffer(&shm, w, h, qh) {
+                            if let Some(old) = barrier.buffer.replace(buf) {
+                                old.destroy();
+                            }
+                            if let Some(b) = &barrier.buffer {
+                                barrier.surface.attach(Some(b), 0, 0);
+                                barrier.surface.damage_buffer(0, 0, w as i32, h as i32);
+                            }
+                        }
+                    }
+                    barrier.surface.commit();
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                if let Some(b) = state.barriers.remove(edge) {
+                    state.surface_to_edge.remove(&b.surface.id());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                if state.emul_active
+                    || state.capture.is_some()
+                    || state.last_release_at.elapsed() < Duration::from_millis(200)
+                {
+                    return;
+                }
+                if let Some(&edge) = state.surface_to_edge.get(&surface.id()) {
+                    if state.active_edges.contains(&edge) {
+                        let pos = if let Some(b) = state.barriers.get(&edge) {
+                            match edge {
+                                Edge::Left | Edge::Right => {
+                                    (surface_y / b.height.max(1) as f64).clamp(0.0, 1.0) as f32
+                                }
+                                Edge::Top | Edge::Bottom => {
+                                    (surface_x / b.width.max(1) as f64).clamp(0.0, 1.0) as f32
+                                }
+                            }
+                        } else {
+                            0.5
+                        };
+                        state.start_capture(edge, pos, serial, qh);
+                    }
+                }
+            }
+            wl_pointer::Event::Button { button, state: st, .. } => {
+                if state.capture.is_some() {
+                    let pressed = matches!(st, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                    let _ = state
+                        .event_tx
+                        .send(PlatformEvent::MouseButton { button, pressed });
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                if state.capture.is_some() {
+                    match axis {
+                        WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                            state.scroll_v120 += value120;
+                        }
+                        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                            state.scroll_h120 += value120;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if state.capture.is_some() {
+                    match axis {
+                        WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                            state.scroll_v_cont += value;
+                        }
+                        WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                            state.scroll_h_cont += value;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            wl_pointer::Event::Frame => {
+                if state.capture.is_some() {
+                    let dy = if state.scroll_v120 != 0 {
+                        state.scroll_v120 as f64 / 120.0
+                    } else if state.scroll_v_cont.abs() > 0.001 {
+                        state.scroll_v_cont / 15.0
+                    } else {
+                        0.0
+                    };
+                    let dx = if state.scroll_h120 != 0 {
+                        state.scroll_h120 as f64 / 120.0
+                    } else if state.scroll_h_cont.abs() > 0.001 {
+                        state.scroll_h_cont / 15.0
+                    } else {
+                        0.0
+                    };
+                    state.scroll_v120 = 0;
+                    state.scroll_h120 = 0;
+                    state.scroll_v_cont = 0.0;
+                    state.scroll_h_cont = 0.0;
+                    if dx.abs() > 0.0001 || dy.abs() > 0.0001 {
+                        let _ = state.event_tx.send(PlatformEvent::MouseScroll { dx, dy });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            if state.capture.is_some() && (dx != 0.0 || dy != 0.0) {
+                let _ = state.event_tx.send(PlatformEvent::MouseMove { dx, dy });
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) && size > 0 {
+                    let ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            size as usize,
+                            libc::PROT_READ,
+                            libc::MAP_PRIVATE,
+                            fd.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    if ptr != libc::MAP_FAILED {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
+                        state.keymap_bytes = Some(slice.to_vec());
+                        unsafe {
+                            libc::munmap(ptr, size as usize);
+                        }
+                        state.keymap_uploaded = false;
+                        state.upload_keymap_if_ready();
+                    }
+                }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
+                if let Some(cap) = &state.capture {
+                    let edge = cap.edge;
+                    let pressed =
+                        matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                    if pressed {
+                        state.captured_keys.insert(key);
+                        if is_emergency_release(&state.captured_keys) {
+                            state.release_capture(edge, true);
+                            let _ = state.event_tx.send(PlatformEvent::EmergencyRelease);
+                            return;
+                        }
+                    } else {
+                        state.captured_keys.remove(&key);
+                    }
+                    let _ = state
+                        .event_tx
+                        .send(PlatformEvent::Key { evdev: key, pressed });
+                }
+            }
+            wl_keyboard::Event::Modifiers { mods_locked, .. } => {
+                if !state.emul_active {
+                    state.emul_locked_mods = mods_locked;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn create_wake_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    Some((fds[0], fds[1]))
+}
+
+pub fn spawn_wayland_backend() -> PlatformHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PlatformCommand>();
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<PlatformEvent>();
+
+    let (read_fd, write_fd) = create_wake_pipe().unwrap_or((-1, -1));
+    let wake_fd = Arc::new(AtomicI32::new(write_fd));
+    let wake_fd_clone = wake_fd.clone();
+
+    std::thread::Builder::new()
+        .name("lan-flow-wayland".into())
+        .spawn(move || {
+            let conn = match Connection::connect_to_env() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = event_tx.send(PlatformEvent::Error(format!(
+                        "Cannot connect to Wayland display: {e}"
+                    )));
+                    return;
+                }
+            };
+
+            let mut event_queue = conn.new_event_queue::<WaylandState>();
+            let qh = event_queue.handle();
+            let display = conn.display();
+            let _registry = display.get_registry(&qh, ());
+
+            let mut state = WaylandState::new(event_tx.clone());
+
+            // Initial two roundtrips so globals, seat capabilities, outputs, and keymap bind.
+            let _ = event_queue.roundtrip(&mut state);
+            let _ = event_queue.roundtrip(&mut state);
+            state.ensure_virtual_devices(&qh);
+            let _ = event_queue.roundtrip(&mut state);
+
+            let mut missing = Vec::new();
+            if state.layer_shell.is_none() {
+                missing.push("zwlr_layer_shell_v1");
+            }
+            if state.pointer_constraints.is_none() {
+                missing.push("zwp_pointer_constraints_v1");
+            }
+            if state.relative_pointer_mgr.is_none() {
+                missing.push("zwp_relative_pointer_manager_v1");
+            }
+            if state.virtual_pointer_mgr.is_none() {
+                missing.push("zwlr_virtual_pointer_manager_v1");
+            }
+            if state.virtual_keyboard_mgr.is_none() {
+                missing.push("zwp_virtual_keyboard_manager_v1");
+            }
+            if missing.is_empty() {
+                let bounds = state.desktop_bounds();
+                let _ = event_tx.send(PlatformEvent::Status(format!(
+                    "Wayland ready ({}x{}, full capture + emulation)",
+                    (bounds.2 - bounds.0) as i32,
+                    (bounds.3 - bounds.1) as i32
+                )));
+            } else {
+                let _ = event_tx.send(PlatformEvent::Error(format!(
+                    "Wayland compositor missing protocols: {}",
+                    missing.join(", ")
+                )));
+            }
+
+            let mut running = true;
+            while running {
+                let _ = event_queue.dispatch_pending(&mut state);
+                let _ = conn.flush();
+
+                // Drain pending commands from engine
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        PlatformCommand::SetActiveEdges(edges) => {
+                            if state.active_edges != edges {
+                                state.active_edges = edges;
+                                state.rebuild_barriers(&qh);
+                            }
+                        }
+                        PlatformCommand::ReleaseCapture { edge } => {
+                            state.release_capture(edge, true);
+                        }
+                        PlatformCommand::BeginEmulation { entry_edge, pos } => {
+                            state.begin_emulation(entry_edge, pos, &qh);
+                        }
+                        PlatformCommand::EndEmulation => {
+                            state.end_emulation();
+                        }
+                        PlatformCommand::EmulateMouseMove { dx, dy } => {
+                            state.emulate_mouse_move(dx, dy);
+                        }
+                        PlatformCommand::EmulateMouseButton { button, pressed } => {
+                            state.emulate_mouse_button(button, pressed);
+                        }
+                        PlatformCommand::EmulateMouseScroll { dx, dy } => {
+                            state.emulate_mouse_scroll(dx, dy);
+                        }
+                        PlatformCommand::EmulateKey { evdev, pressed } => {
+                            state.emulate_key(evdev, pressed, &qh);
+                        }
+                        PlatformCommand::ReleaseAllEmulated => {
+                            state.release_all_emulated();
+                        }
+                        PlatformCommand::Shutdown => {
+                            if let Some(cap) = &state.capture {
+                                let e = cap.edge;
+                                state.release_capture(e, false);
+                            }
+                            state.release_all_emulated();
+                            running = false;
+                            break;
+                        }
+                    }
+                }
+
+                if !running {
+                    break;
+                }
+
+                let _ = conn.flush();
+
+                // Prepare non-blocking Wayland read and poll both Wayland fd and wakeup pipe.
+                if let Some(guard) = event_queue.prepare_read() {
+                    let wl_fd = guard.connection_fd().as_raw_fd();
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: wl_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: read_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let nfds = if read_fd >= 0 { 2 } else { 1 };
+                    let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 100) };
+                    if ret > 0 {
+                        if (pfds[0].revents & libc::POLLIN) != 0 {
+                            let _ = guard.read();
+                        } else {
+                            drop(guard);
+                        }
+                        if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                            let mut drain = [0u8; 64];
+                            while unsafe {
+                                libc::read(
+                                    read_fd,
+                                    drain.as_mut_ptr() as *mut libc::c_void,
+                                    drain.len(),
+                                )
+                            } > 0
+                            {}
+                        }
+                    } else {
+                        drop(guard);
+                    }
+                }
+            }
+
+            let wfd = wake_fd.swap(-1, Ordering::SeqCst);
+            if wfd >= 0 {
+                unsafe { libc::close(wfd) };
+            }
+            if read_fd >= 0 {
+                unsafe { libc::close(read_fd) };
+            }
+        })
+        .expect("failed to spawn wayland backend thread");
+
+    PlatformHandle {
+        cmd_tx,
+        event_rx,
+        wake_fn: Box::new(move || {
+            let fd = wake_fd_clone.load(Ordering::SeqCst);
+            if fd >= 0 {
+                let b = [1u8; 1];
+                unsafe {
+                    libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+                }
+            }
+        }),
+    }
+}
