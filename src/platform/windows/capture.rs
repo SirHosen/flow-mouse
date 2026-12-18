@@ -8,49 +8,89 @@ use crate::platform::windows::emulate::{
 use crate::platform::{PlatformCommand, PlatformEvent, PlatformHandle};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WHEEL_DELTA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PeekMessageW, PostThreadMessageW, RegisterClassExW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 
 const WM_WAKE_CMD: u32 = WM_USER + 42;
-const WM_WARP_CENTER: u32 = WM_USER + 43;
+const WM_CAPTURE_UI: u32 = WM_USER + 43;
+const TRAP_SIZE: i32 = 64;
 
 struct WinHookState {
     event_tx: mpsc::UnboundedSender<PlatformEvent>,
     thread_id: u32,
+    trap_hwnd: HWND,
     active_edges: Vec<Edge>,
     capturing_edge: Option<Edge>,
     capture_center: POINT,
+    capture_entry_pos: f32,
     captured_keys: HashSet<u32>,
     last_release_at: Instant,
     emulator: WindowsEmulator,
 }
 
 impl WinHookState {
-    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>, thread_id: u32) -> Self {
+    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>, thread_id: u32, trap_hwnd: HWND) -> Self {
         Self {
             event_tx,
             thread_id,
+            trap_hwnd,
             active_edges: Vec::new(),
             capturing_edge: None,
             capture_center: POINT { x: 0, y: 0 },
+            capture_entry_pos: 0.5,
             captured_keys: HashSet::new(),
             last_release_at: Instant::now() - Duration::from_secs(5),
             emulator: WindowsEmulator::new(),
+        }
+    }
+
+    fn show_trap(&self) {
+        if !self.trap_hwnd.is_null() {
+            let x = self.capture_center.x - TRAP_SIZE / 2;
+            let y = self.capture_center.y - TRAP_SIZE / 2;
+            unsafe {
+                SetWindowPos(
+                    self.trap_hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    TRAP_SIZE,
+                    TRAP_SIZE,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                SetCursorPos(self.capture_center.x, self.capture_center.y);
+            }
+        } else {
+            unsafe {
+                SetCursorPos(self.capture_center.x, self.capture_center.y);
+            }
+        }
+    }
+
+    fn hide_trap(&self) {
+        if !self.trap_hwnd.is_null() {
+            unsafe {
+                ShowWindow(self.trap_hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -58,13 +98,26 @@ impl WinHookState {
         if self.capturing_edge.take().is_some() {
             self.captured_keys.clear();
             self.last_release_at = Instant::now();
+            self.hide_trap();
+            if self.thread_id != 0 {
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_CAPTURE_UI, 0, 0);
+                }
+            }
             if nudge {
                 let vs = virtual_screen_bounds();
+                let p = self.capture_entry_pos.clamp(0.0, 1.0) as f64;
                 let (nx, ny) = match edge {
-                    Edge::Left => (vs.x + 14, self.capture_center.y),
-                    Edge::Right => (vs.x + vs.w - 15, self.capture_center.y),
-                    Edge::Top => (self.capture_center.x, vs.y + 14),
-                    Edge::Bottom => (self.capture_center.x, vs.y + vs.h - 15),
+                    Edge::Left => (vs.x + 14, vs.y + (p * (vs.h - 1) as f64).round() as i32),
+                    Edge::Right => (
+                        vs.x + vs.w - 15,
+                        vs.y + (p * (vs.h - 1) as f64).round() as i32,
+                    ),
+                    Edge::Top => (vs.x + (p * (vs.w - 1) as f64).round() as i32, vs.y + 14),
+                    Edge::Bottom => (
+                        vs.x + (p * (vs.w - 1) as f64).round() as i32,
+                        vs.y + vs.h - 15,
+                    ),
                 };
                 unsafe {
                     SetCursorPos(nx, ny);
@@ -76,6 +129,54 @@ impl WinHookState {
 
 thread_local! {
     static HOOK_STATE: RefCell<Option<WinHookState>> = const { RefCell::new(None) };
+}
+
+/// Topmost nearly-invisible window (alpha=1/255) that hides the Windows cursor cleanly via
+/// `WM_SETCURSOR -> SetCursor(NULL)` ONLY while input is captured — never mutating system cursors.
+unsafe extern "system" fn trap_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        SetCursor(null_mut());
+        return 1;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn create_cursor_trap_window() -> HWND {
+    let class_name: Vec<u16> = "LanFlowCursorTrap\0".encode_utf16().collect();
+    let hinst = unsafe { GetModuleHandleW(null_mut()) };
+    let mut wc: WNDCLASSEXW = unsafe { std::mem::zeroed() };
+    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(trap_wnd_proc);
+    wc.hInstance = hinst;
+    wc.lpszClassName = class_name.as_ptr();
+    unsafe {
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            TRAP_SIZE,
+            TRAP_SIZE,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if !hwnd.is_null() {
+            // Alpha = 1/255: invisible to the eye, yet Windows still routes WM_SETCURSOR to it.
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        hwnd
+    }
 }
 
 unsafe extern "system" fn mouse_hook_proc(
@@ -128,12 +229,15 @@ unsafe extern "system" fn mouse_hook_proc(
                             y: vs.y + vs.h / 2,
                         };
                         st.capture_center = center;
+                        st.capture_entry_pos = pos;
                         st.capturing_edge = Some(edge);
                         st.captured_keys.clear();
+                        // Immediately show invisible trap window & warp via message loop so the
+                        // cursor vanishes completely instead of sitting visibly mid-screen.
                         unsafe {
                             SetCursorPos(center.x, center.y);
                             if st.thread_id != 0 {
-                                PostThreadMessageW(st.thread_id, WM_WARP_CENTER, 0, 0);
+                                PostThreadMessageW(st.thread_id, WM_CAPTURE_UI, 1, 0);
                             }
                         }
                         let _ = st
@@ -145,7 +249,7 @@ unsafe extern "system" fn mouse_hook_proc(
                 return false;
             }
 
-            // Actively capturing: forward and swallow!
+            // Actively capturing: forward relative motion and swallow!
             match msg {
                 WM_MOUSEMOVE => {
                     let dx = (ms.pt.x - st.capture_center.x) as f64;
@@ -338,6 +442,7 @@ fn process_commands(cmd_rx: &mut mpsc::UnboundedReceiver<PlatformCommand>) -> bo
                     if let Some(e) = st.capturing_edge {
                         st.release_capture(e, false);
                     }
+                    st.hide_trap();
                     st.emulator.release_all();
                     keep_running = false;
                 }
@@ -365,8 +470,10 @@ pub fn spawn_windows_backend() -> PlatformHandle {
             let tid = unsafe { GetCurrentThreadId() };
             thread_id.store(tid, Ordering::SeqCst);
 
+            let trap_hwnd = create_cursor_trap_window();
+
             HOOK_STATE.with(|cell| {
-                *cell.borrow_mut() = Some(WinHookState::new(event_tx.clone(), tid));
+                *cell.borrow_mut() = Some(WinHookState::new(event_tx.clone(), tid, trap_hwnd));
             });
 
             let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -397,13 +504,13 @@ pub fn spawn_windows_backend() -> PlatformHandle {
                     if !process_commands(&mut cmd_rx) {
                         break;
                     }
-                } else if msg.message == WM_WARP_CENTER {
+                } else if msg.message == WM_CAPTURE_UI {
                     HOOK_STATE.with(|cell| {
                         if let Some(st) = cell.borrow().as_ref() {
-                            if st.capturing_edge.is_some() {
-                                unsafe {
-                                    SetCursorPos(st.capture_center.x, st.capture_center.y);
-                                }
+                            if msg.wParam == 1 && st.capturing_edge.is_some() {
+                                st.show_trap();
+                            } else {
+                                st.hide_trap();
                             }
                         }
                     });
@@ -423,6 +530,9 @@ pub fn spawn_windows_backend() -> PlatformHandle {
             }
             if !kb_hook.is_null() {
                 unsafe { UnhookWindowsHookEx(kb_hook) };
+            }
+            if !trap_hwnd.is_null() {
+                unsafe { DestroyWindow(trap_hwnd) };
             }
             HOOK_STATE.with(|cell| {
                 *cell.borrow_mut() = None;

@@ -223,8 +223,10 @@ impl LanFlowApp {
             ui.add_space(10.0);
 
             let avail_w = ui.available_width();
-            let center_w = (avail_w * 0.36).clamp(124.0, 156.0);
-            let side_w = ((avail_w - center_w - 28.0) / 2.0).max(90.0);
+            let map_w = avail_w.min(540.0);
+            let outer_pad = ((avail_w - map_w) * 0.5).max(0.0);
+            let center_w = (map_w * 0.34).clamp(124.0, 162.0);
+            let side_w = ((map_w - center_w - 28.0) / 2.0).max(90.0);
             let top_w = center_w;
 
             // Choose a primary target peer when clicking an empty edge slot to reposition easily
@@ -241,7 +243,8 @@ impl LanFlowApp {
 
             // TOP SLOT
             ui.horizontal(|ui| {
-                let pad = ((avail_w - top_w) * 0.5).max(0.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let pad = outer_pad + ((map_w - top_w) * 0.5).max(0.0);
                 ui.add_space(pad);
                 self.render_edge_slot(
                     ui,
@@ -256,7 +259,10 @@ impl LanFlowApp {
 
             // MIDDLE ROW: LEFT | THIS PC | RIGHT
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if outer_pad > 0.0 {
+                    ui.add_space(outer_pad);
+                }
                 self.render_edge_slot(
                     ui,
                     Edge::Left,
@@ -264,6 +270,7 @@ impl LanFlowApp {
                     snap.edge_links.get(&Edge::Left),
                     movable_peer.as_ref(),
                 );
+                ui.add_space(14.0);
 
                 // Center card: THIS PC (click to copy IP)
                 let (rect, resp) =
@@ -315,6 +322,7 @@ impl LanFlowApp {
                     self.copied_at = Some(Instant::now());
                 }
 
+                ui.add_space(14.0);
                 self.render_edge_slot(
                     ui,
                     Edge::Right,
@@ -328,7 +336,8 @@ impl LanFlowApp {
 
             // BOTTOM SLOT
             ui.horizontal(|ui| {
-                let pad = ((avail_w - top_w) * 0.5).max(0.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let pad = outer_pad + ((map_w - top_w) * 0.5).max(0.0);
                 ui.add_space(pad);
                 self.render_edge_slot(
                     ui,

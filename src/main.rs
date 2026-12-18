@@ -16,7 +16,34 @@ mod ui;
 use config::AppConfig;
 use std::path::PathBuf;
 
+fn install_crash_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = AppConfig::default_path()
+            .parent()
+            .map(|p| p.join("crash.log"))
+            .unwrap_or_else(|| PathBuf::from("lan-flow-crash.log"));
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let entry = format!("[{secs}] PANIC: {info}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+        eprintln!("{entry}");
+    }));
+}
+
 fn main() {
+    install_crash_logger();
     let args: Vec<String> = std::env::args().collect();
     let mut headless = false;
     let mut config_path = AppConfig::default_path();
