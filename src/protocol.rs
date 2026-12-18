@@ -60,6 +60,9 @@ pub enum WireMessage {
     ReleaseAll,
     ClipboardText(String),
     ClipboardPng(Vec<u8>),
+    /// Announces which edge the sender placed the receiver on, so the receiver
+    /// automatically activates the opposite edge for zero-config 2-way flow.
+    LinkEdge { my_edge: Edge },
 }
 
 fn compute_auth_tag(label: &[u8], secret: &str, a: &[u8; 16], b: &[u8; 16]) -> [u8; 32] {
@@ -387,6 +390,9 @@ mod tests {
             },
             WireMessage::ClipboardText("Halo dari Linux ke Windows! 🚀".into()),
             WireMessage::ClipboardPng(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]),
+            WireMessage::LinkEdge {
+                my_edge: Edge::Right,
+            },
             WireMessage::Leave { pos: 0.5 },
         ];
 

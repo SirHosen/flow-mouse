@@ -27,9 +27,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_WAKE_CMD: u32 = WM_USER + 42;
+const WM_WARP_CENTER: u32 = WM_USER + 43;
 
 struct WinHookState {
     event_tx: mpsc::UnboundedSender<PlatformEvent>,
+    thread_id: u32,
     active_edges: Vec<Edge>,
     capturing_edge: Option<Edge>,
     capture_center: POINT,
@@ -39,9 +41,10 @@ struct WinHookState {
 }
 
 impl WinHookState {
-    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>) -> Self {
+    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>, thread_id: u32) -> Self {
         Self {
             event_tx,
+            thread_id,
             active_edges: Vec::new(),
             capturing_edge: None,
             capture_center: POINT { x: 0, y: 0 },
@@ -106,10 +109,10 @@ unsafe extern "system" fn mouse_hook_proc(
                 {
                     let vs = virtual_screen_bounds();
                     let hit = st.active_edges.iter().copied().find(|&edge| match edge {
-                        Edge::Left => ms.pt.x <= vs.x,
-                        Edge::Right => ms.pt.x >= vs.x + vs.w - 1,
-                        Edge::Top => ms.pt.y <= vs.y,
-                        Edge::Bottom => ms.pt.y >= vs.y + vs.h - 1,
+                        Edge::Left => ms.pt.x <= vs.x + 1,
+                        Edge::Right => ms.pt.x >= vs.x + vs.w - 2,
+                        Edge::Top => ms.pt.y <= vs.y + 1,
+                        Edge::Bottom => ms.pt.y >= vs.y + vs.h - 2,
                     });
                     if let Some(edge) = hit {
                         let pos = match edge {
@@ -129,6 +132,9 @@ unsafe extern "system" fn mouse_hook_proc(
                         st.captured_keys.clear();
                         unsafe {
                             SetCursorPos(center.x, center.y);
+                            if st.thread_id != 0 {
+                                PostThreadMessageW(st.thread_id, WM_WARP_CENTER, 0, 0);
+                            }
                         }
                         let _ = st
                             .event_tx
@@ -360,7 +366,7 @@ pub fn spawn_windows_backend() -> PlatformHandle {
             thread_id.store(tid, Ordering::SeqCst);
 
             HOOK_STATE.with(|cell| {
-                *cell.borrow_mut() = Some(WinHookState::new(event_tx.clone()));
+                *cell.borrow_mut() = Some(WinHookState::new(event_tx.clone(), tid));
             });
 
             let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -391,6 +397,16 @@ pub fn spawn_windows_backend() -> PlatformHandle {
                     if !process_commands(&mut cmd_rx) {
                         break;
                     }
+                } else if msg.message == WM_WARP_CENTER {
+                    HOOK_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow().as_ref() {
+                            if st.capturing_edge.is_some() {
+                                unsafe {
+                                    SetCursorPos(st.capture_center.x, st.capture_center.y);
+                                }
+                            }
+                        }
+                    });
                 } else {
                     unsafe {
                         TranslateMessage(&msg);

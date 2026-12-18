@@ -7,6 +7,7 @@ use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
+    #[allow(dead_code)]
     pub instance_id: String,
     pub hostname: String,
     pub ip: IpAddr,
