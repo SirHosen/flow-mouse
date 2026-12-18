@@ -13,6 +13,10 @@ Share one mouse, keyboard, and clipboard seamlessly across **Linux (Wayland / Hy
 [![Security](https://img.shields.io/badge/Crypto-AES--256--GCM-22c55e)](#security--safety)
 [![License: MIT](https://img.shields.io/badge/License-MIT-94a3b8)](LICENSE)
 
+<br />
+
+<img src="assets/screenshot.png" alt="LAN Flow UI Preview" width="680" />
+
 </div>
 
 ---
