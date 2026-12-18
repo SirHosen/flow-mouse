@@ -1,7 +1,7 @@
 use crate::config::PeerConfig;
 use crate::protocol::{
-    client_handshake, server_handshake, EncryptedReader, EncryptedWriter, PeerInfo, StreamKind,
-    WireMessage,
+    client_handshake, server_handshake, server_reply_probe, EncryptedReader, EncryptedWriter,
+    PeerInfo, StreamKind, WireMessage, PROBE_MAGIC,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -35,6 +35,7 @@ pub enum NetEvent {
         peer_id: u32,
         error: Option<String>,
     },
+    ListenStatus(Option<String>),
     Message {
         instance_id: String,
         msg: WireMessage,
@@ -56,6 +57,7 @@ pub struct NetworkManager {
     peers_cfg: Arc<Mutex<Vec<PeerConfig>>>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     rebind_tx: mpsc::UnboundedSender<u16>,
+    dial_now_tx: mpsc::UnboundedSender<()>,
 }
 
 impl NetworkManager {
@@ -66,6 +68,7 @@ impl NetworkManager {
     ) -> (Self, mpsc::UnboundedReceiver<NetEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
+        let (dial_now_tx, dial_now_rx) = mpsc::unbounded_channel();
 
         let mgr = Self {
             local_info: Arc::new(Mutex::new(local_info.clone())),
@@ -74,12 +77,17 @@ impl NetworkManager {
             peers_cfg: Arc::new(Mutex::new(initial_peers)),
             event_tx,
             rebind_tx,
+            dial_now_tx,
         };
 
         mgr.spawn_listener(local_info.listen_port, rebind_rx);
-        mgr.spawn_dialer();
+        mgr.spawn_dialer(dial_now_rx);
 
         (mgr, event_rx)
+    }
+
+    pub fn dial_now(&self) {
+        let _ = self.dial_now_tx.send(());
     }
 
     pub fn update_settings(&self, port: u16, secret: String) {
@@ -152,12 +160,17 @@ impl NetworkManager {
                 let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
                 let listener = match TcpListener::bind(bind_addr).await {
                     Ok(l) => {
+                        let _ = mgr.event_tx.send(NetEvent::ListenStatus(None));
                         let _ = mgr
                             .event_tx
                             .send(NetEvent::Log(format!("Listening on TCP :{port}")));
                         l
                     }
                     Err(e) => {
+                        let msg = format!(
+                            "Port {port} already in use ({e}) — close any duplicate LAN Flow window"
+                        );
+                        let _ = mgr.event_tx.send(NetEvent::ListenStatus(Some(msg.clone())));
                         let _ = mgr.event_tx.send(NetEvent::Log(format!(
                             "Failed to bind TCP :{port}: {e}"
                         )));
@@ -199,6 +212,25 @@ impl NetworkManager {
         let secret = self.secret.lock().unwrap().clone();
         let local_info = self.local_info.lock().unwrap().clone();
 
+        // Peek magic first so lightweight `LFPB` LAN discovery probes get answered
+        // immediately without authentication or error log noise.
+        let mut magic = [0u8; 4];
+        match tokio::time::timeout(Duration::from_secs(2), stream.peek(&mut magic)).await {
+            Ok(Ok(4)) if &magic == PROBE_MAGIC => {
+                let mut stream = stream;
+                let mut discard = [0u8; 4];
+                if tokio::io::AsyncReadExt::read_exact(&mut stream, &mut discard)
+                    .await
+                    .is_ok()
+                {
+                    let _ = server_reply_probe(stream, &local_info).await;
+                }
+                return;
+            }
+            Ok(Ok(_)) => {}
+            _ => return,
+        }
+
         let hs = tokio::time::timeout(
             Duration::from_secs(5),
             server_handshake(stream, &secret, local_info.clone()),
@@ -239,13 +271,18 @@ impl NetworkManager {
         }
     }
 
-    fn spawn_dialer(&self) {
+    fn spawn_dialer(&self, mut dial_now_rx: mpsc::UnboundedReceiver<()>) {
         let mgr = self.clone();
         tokio::spawn(async move {
             let mut last_error_by_peer: HashMap<u32, String> = HashMap::new();
             let in_flight: Arc<Mutex<HashMap<u32, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
 
             loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    Some(()) = dial_now_rx.recv() => {}
+                }
                 let peers = mgr.peers_cfg.lock().unwrap().clone();
                 for peer in peers {
                     if !peer.enabled || peer.host.trim().is_empty() {
@@ -394,8 +431,6 @@ impl NetworkManager {
                         in_flight_c.lock().unwrap().remove(&peer_id);
                     });
                 }
-
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
     }
@@ -783,5 +818,25 @@ mod tests {
         })
         .await
         .expect("node A should receive clipboard text");
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_answers_lfpb_discovery_probe() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let info = PeerInfo {
+            instance_id: "probe-srv".into(),
+            hostname: "omarchy".into(),
+            os: "Linux".into(),
+            listen_port: port,
+        };
+        let (_mgr, _rx) = NetworkManager::spawn(info.clone(), "pin".into(), vec![]);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let got = crate::protocol::client_probe(stream).await.unwrap();
+        assert_eq!(got, info);
     }
 }

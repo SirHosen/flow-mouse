@@ -2,7 +2,7 @@ use crate::clipboard::{spawn_clipboard, ClipboardCommand, ClipboardContent, Clip
 use crate::config::{
     detect_local_ipv4, local_hostname, local_os_name, AppConfig, Edge, PeerConfig,
 };
-use crate::discovery::{spawn_discovery, DiscoveredPeer};
+use crate::discovery::{spawn_discovery, DiscoveredPeer, DiscoveryStatus};
 use crate::network::{ConnectedPeerInfo, NetEvent, NetworkManager};
 use crate::platform::{spawn_platform, PlatformCommand, PlatformEvent};
 use crate::protocol::{PeerInfo, WireMessage};
@@ -38,6 +38,7 @@ pub struct EdgeLink {
     pub connected: bool,
     pub rtt_ms: Option<f32>,
     pub auto_mirrored: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,8 @@ pub struct UiSnapshot {
     pub last_clipboard_activity: String,
     pub connected: Vec<ConnectedPeerInfo>,
     pub discovered: Vec<DiscoveredPeer>,
+    pub discovery_status: DiscoveryStatus,
+    pub listen_error: Option<String>,
     pub edge_links: HashMap<Edge, EdgeLink>,
     pub peer_errors: HashMap<u32, String>,
     pub logs: VecDeque<(u64, String)>,
@@ -67,6 +70,7 @@ pub enum UiAction {
         port: u16,
         edge: Edge,
     },
+    ScanNow,
     RemovePeer(u32),
     SetPeerEdge(u32, Edge),
     SetPeerEnabled(u32, bool),
@@ -124,6 +128,8 @@ pub fn spawn_engine(
         last_clipboard_activity: "Ready — copy text or screenshots on either PC".into(),
         connected: Vec::new(),
         discovered: Vec::new(),
+        discovery_status: DiscoveryStatus::default(),
+        listen_error: None,
         edge_links: HashMap::new(),
         peer_errors: HashMap::new(),
         logs: VecDeque::with_capacity(120),
@@ -138,6 +144,9 @@ pub fn spawn_engine(
         let listen_port_shared = Arc::new(Mutex::new(config.port));
         let discovered_map: Arc<Mutex<HashMap<String, DiscoveredPeer>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let discovery_status: Arc<Mutex<DiscoveryStatus>> =
+            Arc::new(Mutex::new(DiscoveryStatus::default()));
+        let (scan_now_tx, scan_now_rx) = mpsc::unbounded_channel::<()>();
         // Edges automatically learned from connected peers via `WireMessage::LinkEdge`
         let mut auto_edges: HashMap<String, Edge> = HashMap::new();
 
@@ -158,6 +167,8 @@ pub fn spawn_engine(
             listen_port_shared.clone(),
             config.discovery_port,
             discovered_map.clone(),
+            discovery_status.clone(),
+            scan_now_rx,
         );
 
         let mut platform = spawn_platform();
@@ -203,7 +214,8 @@ pub fn spawn_engine(
 
         let build_edge_links = |cfg: &AppConfig,
                                 connected: &[ConnectedPeerInfo],
-                                auto_map: &HashMap<String, Edge>|
+                                auto_map: &HashMap<String, Edge>,
+                                peer_errors: &HashMap<u32, String>|
          -> HashMap<Edge, EdgeLink> {
             let mut map = HashMap::new();
             for p in &cfg.peers {
@@ -223,6 +235,11 @@ pub fn spawn_engine(
                         connected: conn.is_some(),
                         rtt_ms: conn.and_then(|c| c.rtt_ms),
                         auto_mirrored: false,
+                        error: if conn.is_some() {
+                            None
+                        } else {
+                            peer_errors.get(&p.id).cloned()
+                        },
                     },
                 );
             }
@@ -238,6 +255,7 @@ pub fn spawn_engine(
                             connected: true,
                             rtt_ms: c.rtt_ms,
                             auto_mirrored: true,
+                            error: None,
                         });
                     }
                 }
@@ -288,18 +306,21 @@ pub fn spawn_engine(
                                 mode: &KvmMode,
                                 net: &NetworkManager,
                                 auto_map: &HashMap<String, Edge>,
-                                disc: &Arc<Mutex<HashMap<String, DiscoveredPeer>>>| {
+                                disc: &Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+                                dstatus: &Arc<Mutex<DiscoveryStatus>>| {
             let connected = net.connected_peers();
-            let edge_links = build_edge_links(cfg, &connected, auto_map);
             let mut dlist: Vec<DiscoveredPeer> = disc.lock().unwrap().values().cloned().collect();
             dlist.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+            let dstat = dstatus.lock().unwrap().clone();
 
             let mut s = snap.lock().unwrap();
+            let edge_links = build_edge_links(cfg, &connected, auto_map, &s.peer_errors);
             s.config = cfg.clone();
             s.mode = mode.clone();
             s.connected = connected;
             s.edge_links = edge_links;
             s.discovered = dlist;
+            s.discovery_status = dstat;
         };
 
         push_log(
@@ -313,7 +334,7 @@ pub fn spawn_engine(
                     if let Some(ip) = detect_local_ipv4() {
                         snap_ref.lock().unwrap().local_ip = ip.to_string();
                     }
-                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                 }
 
                 Some(ev) = platform.event_rx.recv() => {
@@ -334,7 +355,7 @@ pub fn spawn_engine(
                                     &snap_ref,
                                     format!("Entered {} via {} edge", target.hostname, edge),
                                 );
-                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             } else {
                                 platform.send(PlatformCommand::ReleaseCapture { edge });
                             }
@@ -368,14 +389,14 @@ pub fn spawn_engine(
                                 net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
                                 net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
                                 push_log(&snap_ref, format!("Emergency release from {peer_name}"));
-                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
                         }
                         PlatformEvent::EmulationEdgeLeave { pos } => {
                             if let KvmMode::Emulating { peer_instance_id, peer_name, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
                                 net.send_input(&peer_instance_id, WireMessage::Leave { pos });
                                 push_log(&snap_ref, format!("Returned cursor to {peer_name}"));
-                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
                         }
                         PlatformEvent::Status(msg) => {
@@ -429,7 +450,7 @@ pub fn spawn_engine(
                                 net.send_input(&info.instance_id, WireMessage::LinkEdge { my_edge: p.edge });
                             }
                             sync_barriers(&config, &net, &auto_edges, &platform);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         NetEvent::PeerDisconnected { instance_id, hostname, reason } => {
                             push_log(&snap_ref, format!("Disconnected: {hostname} ({reason})"));
@@ -447,21 +468,27 @@ pub fn spawn_engine(
                                 _ => {}
                             }
                             sync_barriers(&config, &net, &auto_edges, &platform);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         NetEvent::PeerRttUpdated => {
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                        }
+                        NetEvent::ListenStatus(err) => {
+                            snap_ref.lock().unwrap().listen_error = err;
                         }
                         NetEvent::PeerDialStatus { peer_id, error } => {
-                            let mut s = snap_ref.lock().unwrap();
-                            match error {
-                                Some(err) => {
-                                    s.peer_errors.insert(peer_id, err);
-                                }
-                                None => {
-                                    s.peer_errors.remove(&peer_id);
+                            {
+                                let mut s = snap_ref.lock().unwrap();
+                                match error {
+                                    Some(err) => {
+                                        s.peer_errors.insert(peer_id, err);
+                                    }
+                                    None => {
+                                        s.peer_errors.remove(&peer_id);
+                                    }
                                 }
                             }
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         NetEvent::Log(msg) => {
                             push_log(&snap_ref, msg);
@@ -482,7 +509,7 @@ pub fn spawn_engine(
                                         format!("Auto-linked {peer_name} on {opposite} edge (2-way ready)"),
                                     );
                                     sync_barriers(&config, &net, &auto_edges, &platform);
-                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
                                 WireMessage::Enter { edge, pos } => {
                                     if let KvmMode::Capturing { edge: ce, .. } = mode {
@@ -501,7 +528,7 @@ pub fn spawn_engine(
                                     };
                                     platform.send(PlatformCommand::BeginEmulation { entry_edge: edge, pos });
                                     push_log(&snap_ref, format!("Controlled by {peer_name} ({edge} edge)"));
-                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
                                 WireMessage::Leave { .. } => {
                                     match std::mem::replace(&mut mode, KvmMode::Idle) {
@@ -514,7 +541,7 @@ pub fn spawn_engine(
                                         }
                                         KvmMode::Idle => {}
                                     }
-                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
                                 WireMessage::MouseMove { dx, dy } => {
                                     if matches!(mode, KvmMode::Emulating { ref peer_instance_id, .. } if peer_instance_id == &instance_id) {
@@ -587,6 +614,7 @@ pub fn spawn_engine(
                             } else {
                                 name.trim().to_string()
                             };
+                            let mut peer_id_cleared = None;
                             if let Some(existing) = config.peers.iter_mut().find(|p| {
                                 p.host.eq_ignore_ascii_case(&host)
                                     || p.name.eq_ignore_ascii_case(&name)
@@ -594,6 +622,7 @@ pub fn spawn_engine(
                                 existing.edge = edge;
                                 existing.port = port;
                                 existing.enabled = true;
+                                peer_id_cleared = Some(existing.id);
                             } else {
                                 let id = config.next_peer_id();
                                 config.peers.push(PeerConfig {
@@ -605,12 +634,21 @@ pub fn spawn_engine(
                                     enabled: true,
                                 });
                             }
+                            if let Some(pid) = peer_id_cleared {
+                                snap_ref.lock().unwrap().peer_errors.remove(&pid);
+                            }
                             let _ = config.save_to(&config_path);
                             net.update_peers(config.peers.clone());
+                            net.dial_now();
                             announce_configured_edges(&config, &net);
                             sync_barriers(&config, &net, &auto_edges, &platform);
                             push_log(&snap_ref, format!("Linked {name} ({host}) on {edge} edge"));
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                        }
+                        UiAction::ScanNow => {
+                            let _ = scan_now_tx.send(());
+                            push_log(&snap_ref, "Scanning local network...".into());
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::RemovePeer(id) => {
                             config.peers.retain(|p| p.id != id);
@@ -618,7 +656,7 @@ pub fn spawn_engine(
                             let _ = config.save_to(&config_path);
                             net.update_peers(config.peers.clone());
                             sync_barriers(&config, &net, &auto_edges, &platform);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::SetPeerEdge(id, edge) => {
                             if let Some(p) = config.peers.iter_mut().find(|p| p.id == id) {
@@ -628,7 +666,7 @@ pub fn spawn_engine(
                             net.update_peers(config.peers.clone());
                             announce_configured_edges(&config, &net);
                             sync_barriers(&config, &net, &auto_edges, &platform);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::SetPeerEnabled(id, enabled) => {
                             if let Some(p) = config.peers.iter_mut().find(|p| p.id == id) {
@@ -638,7 +676,7 @@ pub fn spawn_engine(
                             net.update_peers(config.peers.clone());
                             announce_configured_edges(&config, &net);
                             sync_barriers(&config, &net, &auto_edges, &platform);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::UpdateSettings { port, secret } => {
                             config.port = port;
@@ -647,18 +685,18 @@ pub fn spawn_engine(
                             let _ = config.save_to(&config_path);
                             net.update_settings(port, secret);
                             push_log(&snap_ref, format!("Updated settings (port {port})"));
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::SetClipboardSync(enabled) => {
                             config.clipboard_sync = enabled;
                             let _ = config.save_to(&config_path);
                             clipboard.send(ClipboardCommand::SetEnabled(enabled));
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::SetMouseSensitivity(sens) => {
                             config.mouse_sensitivity = sens.clamp(0.25, 3.0);
                             let _ = config.save_to(&config_path);
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::ForceRelease => {
                             match std::mem::replace(&mut mode, KvmMode::Idle) {
@@ -675,7 +713,7 @@ pub fn spawn_engine(
                                     platform.send(PlatformCommand::ReleaseAllEmulated);
                                 }
                             }
-                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map);
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::Shutdown => {
                             platform.send(PlatformCommand::Shutdown);

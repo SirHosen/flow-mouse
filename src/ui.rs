@@ -341,6 +341,75 @@ impl LanFlowApp {
         });
     }
 
+    fn render_listen_warning(&self, ui: &mut Ui, snap: &UiSnapshot) {
+        let msg = snap
+            .listen_error
+            .as_deref()
+            .or(snap.discovery_status.bind_warning.as_deref());
+        let Some(warning) = msg else {
+            return;
+        };
+        let fill = Color32::from_rgb(56, 26, 22);
+        let stroke = Stroke::new(1.0_f32, ACCENT_RED);
+        Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    Self::status_dot(ui, ACCENT_RED, 4.5);
+                    ui.label(
+                        RichText::new(warning)
+                            .size(11.5)
+                            .color(Color32::from_rgb(254, 202, 202)),
+                    );
+                });
+            });
+        ui.add_space(10.0);
+    }
+
+    fn short_edge_error(err: &str) -> &'static str {
+        if err.contains("Wrong Pairing Key") {
+            "Wrong Key"
+        } else if err.contains("Not running") {
+            "Port Closed"
+        } else if err.contains("No response") {
+            "No Response"
+        } else if err.contains("unreachable") {
+            "Unreachable"
+        } else if err.contains("not found") {
+            "Host Not Found"
+        } else if err.contains("same PC") {
+            "Same PC"
+        } else {
+            "Failed"
+        }
+    }
+
+    fn first_free_edge(snap: &UiSnapshot) -> Edge {
+        for e in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+            if !snap.edge_links.contains_key(&e) {
+                return e;
+            }
+        }
+        Edge::Right
+    }
+
+    #[cfg(target_os = "windows")]
+    fn trigger_windows_firewall_fix(port: u16, discovery_port: u16) {
+        let inner = format!(
+            "netsh advfirewall firewall delete rule name=LANFlowTCP & \
+             netsh advfirewall firewall delete rule name=LANFlowUDP & \
+             netsh advfirewall firewall add rule name=LANFlowTCP dir=in action=allow protocol=TCP localport={port} profile=any & \
+             netsh advfirewall firewall add rule name=LANFlowUDP dir=in action=allow protocol=UDP localport={discovery_port} profile=any"
+        );
+        let cmd = format!("Start-Process cmd -Verb RunAs -ArgumentList '/c {inner}'");
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .spawn();
+    }
+
     fn render_edge_slot(
         &mut self,
         ui: &mut Ui,
@@ -353,13 +422,28 @@ impl LanFlowApp {
         let p = ui.painter();
 
         if let Some(l) = link {
+            let status = if l.connected {
+                if let Some(ms) = l.rtt_ms {
+                    format!("2-Way · {:.1} ms", ms)
+                } else {
+                    "2-Way Ready".to_string()
+                }
+            } else if let Some(err) = &l.error {
+                Self::short_edge_error(err).to_string()
+            } else {
+                "Connecting...".to_string()
+            };
             let accent = if l.connected {
                 ACCENT_GREEN
+            } else if l.error.is_some() {
+                ACCENT_RED
             } else {
                 ACCENT_AMBER
             };
             let fill = if l.connected {
                 Color32::from_rgb(17, 42, 34)
+            } else if l.error.is_some() {
+                Color32::from_rgb(46, 20, 22)
             } else {
                 Color32::from_rgb(42, 34, 18)
             };
@@ -370,15 +454,6 @@ impl LanFlowApp {
                 Stroke::new(1.5_f32, accent),
                 egui::StrokeKind::Inside,
             );
-            let status = if l.connected {
-                if let Some(ms) = l.rtt_ms {
-                    format!("2-Way · {:.1} ms", ms)
-                } else {
-                    "2-Way Ready".to_string()
-                }
-            } else {
-                "Connecting...".to_string()
-            };
 
             if size.y >= 64.0 {
                 p.text(
@@ -477,6 +552,7 @@ impl LanFlowApp {
     }
 
     fn render_nearby_devices(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
+        let default_edge = Self::first_free_edge(snap);
         Self::card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Nearby Devices").size(13.5).strong());
@@ -489,8 +565,40 @@ impl LanFlowApp {
                     if ui.small_button(lbl).clicked() {
                         self.show_manual_ip = !self.show_manual_ip;
                     }
+
+                    let scanning = snap.discovery_status.scanning;
+                    let scan_btn = egui::Button::new(
+                        RichText::new(if scanning { "Scanning..." } else { "Scan" }).size(11.5),
+                    );
+                    if ui.add_enabled(!scanning, scan_btn).clicked() {
+                        let _ = self.engine.action_tx.send(UiAction::ScanNow);
+                    }
                 });
             });
+
+            // Concise scan status subtitle so users always know which subnet was checked.
+            let subnet_info = if snap.discovery_status.subnets.is_empty() {
+                "detecting LAN".to_string()
+            } else {
+                snap.discovery_status.subnets.join(", ")
+            };
+            let scan_summary = if snap.discovery_status.scanning {
+                format!("Scanning {subnet_info} (TCP {} + UDP {})...", snap.config.port, snap.config.discovery_port)
+            } else if let Some(done) = snap.discovery_status.last_scan_done {
+                let secs = done.elapsed().as_secs();
+                let found = snap.discovered.len();
+                let found_txt = if found == 0 {
+                    "no other PC found yet".to_string()
+                } else if found == 1 {
+                    "1 device found — click it to connect".to_string()
+                } else {
+                    format!("{found} devices found — click one to connect")
+                };
+                format!("{subnet_info} · {found_txt} ({secs}s ago)")
+            } else {
+                format!("{subnet_info} · ready to scan")
+            };
+            ui.label(RichText::new(scan_summary).size(11.0).color(TEXT_MUTED));
 
             ui.add_space(6.0);
 
@@ -499,20 +607,48 @@ impl LanFlowApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Scanning your Wi-Fi for another PC...")
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
+                        RichText::new(if snap.discovery_status.scanning {
+                            "Scanning your Wi-Fi / LAN for another PC..."
+                        } else {
+                            "No other PC running LAN Flow found yet"
+                        })
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("Open LAN Flow on your other PC — it will appear here automatically.")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "Open LAN Flow on both PCs on the same Wi-Fi (allow TCP {} & UDP {} in Firewall).",
+                            snap.config.port, snap.config.discovery_port
+                        ))
+                        .size(11.2)
+                        .color(TEXT_MUTED),
                     );
+                    #[cfg(target_os = "windows")]
+                    {
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Allow in Windows Firewall")
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_CYAN),
+                            )
+                            .clicked()
+                        {
+                            Self::trigger_windows_firewall_fix(
+                                snap.config.port,
+                                snap.config.discovery_port,
+                            );
+                        }
+                    }
                     ui.add_space(4.0);
                 });
             }
 
-            // Show all discovered peers on LAN with dead-simple 1-click Left / Right buttons
+            // Show all auto-discovered peers on LAN — click the card directly to connect,
+            // or pick `< Left` / `Right >` explicitly.
             for d in &snap.discovered {
                 let linked_edge = snap
                     .edge_links
@@ -522,9 +658,16 @@ impl LanFlowApp {
                     })
                     .map(|(e, l)| (*e, l.connected));
 
-                Frame::new()
+                let card_resp = Frame::new()
                     .fill(SURFACE_ALT)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        match linked_edge {
+                            Some((_, true)) => ACCENT_GREEN,
+                            Some((_, false)) => ACCENT_AMBER,
+                            None => BORDER,
+                        },
+                    ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -535,15 +678,44 @@ impl LanFlowApp {
                                 None => ACCENT_CYAN,
                             };
                             Self::status_dot(ui, dot, 4.5);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(&d.hostname).strong().size(13.0));
-                                ui.label(
-                                    RichText::new(format!("{} · {}", d.os, d.ip))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
+                            let info_resp = ui
+                                .vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(RichText::new(&d.hostname).strong().size(13.0));
+                                    let status_txt = match linked_edge {
+                                        Some((e, true)) => {
+                                            format!("{} · {} · Connected ({e})", d.os, d.ip)
+                                        }
+                                        Some((e, false)) => {
+                                            format!("{} · {} · Connecting ({e})...", d.os, d.ip)
+                                        }
+                                        None => {
+                                            format!("{} · {} · Click to connect", d.os, d.ip)
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(status_txt).size(11.0).color(TEXT_MUTED),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if info_resp
+                                .on_hover_text(format!(
+                                    "Click to connect {} on {} edge",
+                                    d.hostname,
+                                    linked_edge.map(|(e, _)| e).unwrap_or(default_edge)
+                                ))
+                                .clicked()
+                            {
+                                let target_edge =
+                                    linked_edge.map(|(e, _)| e).unwrap_or(default_edge);
+                                let _ = self.engine.action_tx.send(UiAction::QuickConnect {
+                                    name: d.hostname.clone(),
+                                    host: d.ip.to_string(),
+                                    port: d.port,
+                                    edge: target_edge,
+                                });
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let mk_btn = |ui: &mut Ui, edge: Edge, label: &str| {
@@ -580,11 +752,14 @@ impl LanFlowApp {
                                 }
                             });
                         });
-                    });
+                    })
+                    .response;
+                let _ = card_resp;
                 ui.add_space(4.0);
             }
 
-            // Show manually configured peers that aren't currently in UDP discovery
+            // Show manually added peers separately labeled as "Manual IP" so they are never
+            // mistaken for live auto-discovered devices.
             for p in &snap.config.peers {
                 let in_disc = snap.discovered.iter().any(|d| {
                     d.ip.to_string() == p.host || d.hostname.eq_ignore_ascii_case(&p.name)
@@ -596,10 +771,13 @@ impl LanFlowApp {
                     .connected
                     .iter()
                     .find(|c| peer_matches_connected(p, c));
+                let has_err = snap.peer_errors.contains_key(&p.id);
                 let dot = if !p.enabled {
                     TEXT_MUTED
                 } else if conn.is_some() {
                     ACCENT_GREEN
+                } else if has_err {
+                    ACCENT_RED
                 } else {
                     ACCENT_AMBER
                 };
@@ -614,7 +792,11 @@ impl LanFlowApp {
                             Self::status_dot(ui, dot, 4.5);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(&p.name).strong().size(13.0));
+                                ui.label(
+                                    RichText::new(format!("{} (Manual IP)", p.name))
+                                        .strong()
+                                        .size(13.0),
+                                );
                                 let (st, st_color) = if !p.enabled {
                                     ("Paused".to_string(), TEXT_MUTED)
                                 } else if let Some(c) = conn {
@@ -629,7 +811,7 @@ impl LanFlowApp {
                                         ACCENT_GREEN,
                                     )
                                 } else if let Some(err) = snap.peer_errors.get(&p.id) {
-                                    (err.clone(), ACCENT_AMBER)
+                                    (err.clone(), Color32::from_rgb(252, 165, 165))
                                 } else {
                                     (format!("Connecting to {}...", p.host), TEXT_MUTED)
                                 };
@@ -657,11 +839,13 @@ impl LanFlowApp {
             if self.show_manual_ip {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let edit_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.manual_host)
                             .hint_text("Other PC IP (e.g. 192.168.100.64)")
                             .desired_width(195.0),
                     );
+                    let enter_pressed = edit_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     egui::ComboBox::from_id_salt("quick_manual_edge")
                         .width(68.0)
                         .selected_text(self.manual_edge.label())
@@ -670,16 +854,15 @@ impl LanFlowApp {
                                 ui.selectable_value(&mut self.manual_edge, e, e.label());
                             }
                         });
-                    if ui
+                    let btn_clicked = ui
                         .add(
                             egui::Button::new(
                                 RichText::new("Connect").color(Color32::WHITE).strong(),
                             )
                             .fill(ACCENT_CYAN),
                         )
-                        .clicked()
-                        && !self.manual_host.trim().is_empty()
-                    {
+                        .clicked();
+                    if (btn_clicked || enter_pressed) && !self.manual_host.trim().is_empty() {
                         let port = self
                             .manual_port
                             .trim()
@@ -783,6 +966,16 @@ impl LanFlowApp {
                     }
                 }
             });
+            #[cfg(target_os = "windows")]
+            {
+                ui.add_space(8.0);
+                if ui.button("Allow LAN Flow in Windows Firewall").clicked() {
+                    Self::trigger_windows_firewall_fix(
+                        snap.config.port,
+                        snap.config.discovery_port,
+                    );
+                }
+            }
         });
 
         ui.add_space(10.0);
@@ -881,6 +1074,7 @@ impl eframe::App for LanFlowApp {
             .show(ctx, |ui| {
                 self.render_header(ui, &snap);
                 ui.add_space(12.0);
+                self.render_listen_warning(ui, &snap);
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.show_settings {

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+#[cfg(not(target_os = "linux"))]
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 
 pub const DEFAULT_PORT: u16 = 24800;
@@ -159,19 +161,135 @@ pub fn local_os_name() -> &'static str {
     }
 }
 
-/// Detect the primary outbound LAN IPv4 address without sending any network packets.
-pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    for target in ["192.168.1.1:80", "10.0.0.1:80", "1.1.1.1:80"] {
-        if sock.connect(target).is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if let IpAddr::V4(ip) = addr.ip() {
-                    if !ip.is_loopback() && !ip.is_unspecified() {
-                        return Some(ip);
+/// Priority score for picking the real Wi-Fi/Ethernet LAN IPv4 address over virtual adapters.
+fn ipv4_priority(ip: Ipv4Addr) -> u8 {
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 168 {
+        0 // Typical home/office Wi-Fi & Ethernet LAN
+    } else if o[0] == 10 {
+        1 // Corporate / home 10.x LAN
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        // Docker/WSL/Hyper-V commonly use 172.17..=31.x.1; keep lower priority
+        if o[3] == 1 {
+            4
+        } else {
+            2
+        }
+    } else if o[0] == 100 && (64..=127).contains(&o[1]) {
+        5 // Tailscale / CGNAT
+    } else {
+        3
+    }
+}
+
+fn is_usable_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+#[cfg(target_os = "linux")]
+fn os_list_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifaddrs) != 0 || ifaddrs.is_null() {
+            return out;
+        }
+        let mut cur = ifaddrs;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let is_up = (flags & libc::IFF_UP) != 0;
+            let is_loop = (flags & libc::IFF_LOOPBACK) != 0;
+            if is_up && !is_loop && !ifa.ifa_addr.is_null() {
+                let sa = &*ifa.ifa_addr;
+                if sa.sa_family as i32 == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if is_usable_ipv4(ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifaddrs);
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_list_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let host = local_hostname();
+    if let Ok(iter) = (host.as_str(), 0u16).to_socket_addrs() {
+        for addr in iter {
+            if let IpAddr::V4(ip) = addr.ip() {
+                if is_usable_ipv4(ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Enumerate all active non-loopback local IPv4 addresses, ordered with real LAN adapters first.
+pub fn list_local_ipv4s() -> Vec<Ipv4Addr> {
+    let mut ips = os_list_ipv4s();
+
+    // Also include the default outbound route IPv4 (handles setups where hostname doesn't map).
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        for target in ["192.168.1.1:80", "10.0.0.1:80", "1.1.1.1:80"] {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V4(ip) = addr.ip() {
+                        if is_usable_ipv4(ip) {
+                            ips.push(ip);
+                        }
                     }
                 }
             }
         }
     }
-    None
+
+    ips.sort_by_key(|ip| (ipv4_priority(*ip), *ip));
+    ips.dedup();
+    ips
+}
+
+/// Return the best primary LAN IPv4 address (preferring 192.168.x.x / 10.x.x.x over virtual bridges).
+pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    list_local_ipv4s().into_iter().next()
+}
+
+/// Return candidate LAN IPv4 addresses suitable for `/24` unicast subnet scanning.
+/// Skips Tailscale/CGNAT (`100.64.0.0/10`) and skips `.1` virtual Docker/WSL bridges when a
+/// real `192.168.x.x` or `10.x.x.x` subnet is present.
+pub fn lan_scan_ipv4s() -> Vec<Ipv4Addr> {
+    let all = list_local_ipv4s();
+    let real: Vec<Ipv4Addr> = all
+        .iter()
+        .copied()
+        .filter(|ip| ipv4_priority(*ip) <= 1)
+        .collect();
+    if !real.is_empty() {
+        return real;
+    }
+    all.into_iter()
+        .filter(|ip| ipv4_priority(*ip) <= 3)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_real_lan_over_docker_and_tailscale() {
+        assert!(ipv4_priority(Ipv4Addr::new(192, 168, 100, 21)) < ipv4_priority(Ipv4Addr::new(172, 18, 0, 1)));
+        assert!(ipv4_priority(Ipv4Addr::new(192, 168, 100, 21)) < ipv4_priority(Ipv4Addr::new(100, 104, 182, 35)));
+        assert!(ipv4_priority(Ipv4Addr::new(10, 0, 0, 5)) < ipv4_priority(Ipv4Addr::new(172, 17, 0, 1)));
+        assert!(!is_usable_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_ipv4(Ipv4Addr::new(169, 254, 10, 2)));
+    }
 }

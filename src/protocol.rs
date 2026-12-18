@@ -8,6 +8,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"LFLW";
+pub const PROBE_MAGIC: &[u8; 4] = b"LFPB";
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_LEN: usize = 20 * 1024 * 1024; // 20 MiB max (for large clipboard PNGs)
 
@@ -263,6 +264,37 @@ where
     ))
 }
 
+/// Lightweight unauthenticated discovery probe over TCP so active `/24` LAN scans
+/// work reliably even when Wi-Fi routers block UDP broadcast or multicast.
+pub async fn client_probe<S>(mut stream: S) -> io::Result<PeerInfo>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(PROBE_MAGIC).await?;
+    stream.flush().await?;
+
+    let mut magic = [0u8; 4];
+    stream.read_exact(&mut magic).await?;
+    if &magic != PROBE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid probe reply magic",
+        ));
+    }
+    let payload = read_plain_frame(&mut stream).await?;
+    bincode::deserialize(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub async fn server_reply_probe<S>(mut stream: S, local_info: &PeerInfo) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    stream.write_all(PROBE_MAGIC).await?;
+    let payload = bincode::serialize(local_info)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_plain_frame(&mut stream, &payload).await
+}
+
 pub async fn server_handshake<S>(
     mut stream: S,
     secret: &str,
@@ -422,5 +454,21 @@ mod tests {
         let cli_res = client_handshake(a, StreamKind::Input, "wrong-pin", info).await;
         assert!(cli_res.is_err());
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn tcp_probe_returns_peer_info() {
+        let (a, b) = tokio::io::duplex(4096);
+        let srv_info = PeerInfo {
+            instance_id: "win-123".into(),
+            hostname: "DESKTOP-WIN".into(),
+            os: "Windows".into(),
+            listen_port: 24800,
+        };
+        let expected = srv_info.clone();
+        let srv = tokio::spawn(async move { server_reply_probe(b, &srv_info).await });
+        let got = client_probe(a).await.unwrap();
+        assert_eq!(got, expected);
+        srv.await.unwrap().unwrap();
     }
 }
