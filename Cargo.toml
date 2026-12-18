@@ -1,9 +1,12 @@
 [package]
 name = "lan-flow"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Simple, fast cross-platform Software KVM (mouse, keyboard, clipboard) for Linux Wayland and Windows"
+description = "Lightweight, ultra-fast Rust Software KVM (mouse, keyboard, and clipboard sync) for Linux Wayland and Windows"
 license = "MIT"
+repository = "https://github.com/SirHosen/flow-mouse"
+keywords = ["kvm", "wayland", "hyprland", "windows", "clipboard"]
+categories = ["network-programming", "os"]
 
 [[bin]]
 name = "lan-flow"
