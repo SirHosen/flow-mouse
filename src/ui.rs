@@ -236,6 +236,9 @@ impl LanFlowApp {
                     KvmMode::Capturing { peer_name, .. } => {
                         (ACCENT_CYAN, format!("Controlling {peer_name}"))
                     }
+                    KvmMode::KeyboardCapture { peer_name, .. } => {
+                        (ACCENT_CYAN, format!("Keys -> {peer_name}"))
+                    }
                     KvmMode::Emulating { peer_name, .. } => {
                         (ACCENT_PURPLE, format!("From {peer_name}"))
                     }
@@ -955,9 +958,9 @@ impl LanFlowApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
-        // Mouse speed
+        // Mouse speed & split keyboard
         Self::card().show(ui, |ui| {
-            ui.label(RichText::new("Pointer Speed").size(13.5).strong());
+            ui.label(RichText::new("Input & Devices").size(13.5).strong());
             ui.add_space(6.0);
             let mut sens = snap.config.mouse_sensitivity as f32;
             ui.horizontal(|ui| {
@@ -975,6 +978,29 @@ impl LanFlowApp {
                         .action_tx
                         .send(UiAction::SetMouseSensitivity(sens as f64));
                 }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Split Keyboard Follow").size(12.5).strong());
+                    ui.label(
+                        RichText::new(
+                            "Turn on if mouse is on one PC and keyboard is on the other PC",
+                        )
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut split = snap.config.split_keyboard;
+                    if Self::toggle_switch(ui, &mut split) {
+                        let _ = self
+                            .engine
+                            .action_tx
+                            .send(UiAction::SetSplitKeyboard(split));
+                    }
+                });
             });
         });
 

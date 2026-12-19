@@ -73,6 +73,8 @@ pub struct AppConfig {
     #[serde(default = "default_sensitivity")]
     pub mouse_sensitivity: f64,
     #[serde(default)]
+    pub split_keyboard: bool,
+    #[serde(default)]
     pub peers: Vec<PeerConfig>,
 }
 
@@ -109,6 +111,7 @@ impl Default for AppConfig {
             clipboard_sync: true,
             clipboard_max_mb: 12,
             mouse_sensitivity: 1.0,
+            split_keyboard: false,
             peers: Vec::new(),
         }
     }

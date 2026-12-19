@@ -20,6 +20,9 @@ pub enum PlatformEvent {
     Key { evdev: u32, pressed: bool },
     /// User pressed emergency release hotkey while captured.
     EmergencyRelease,
+    /// Keyboard-only capture ended locally (e.g. user moved/clicked local mouse on Windows).
+    #[allow(dead_code)]
+    KeyboardCaptureReleased,
     /// While emulating remote input, cursor pushed past the entry edge back to host.
     EmulationEdgeLeave { pos: f32 },
     /// Informational status message.
@@ -34,6 +37,10 @@ pub enum PlatformCommand {
     SetActiveEdges(Vec<Edge>),
     /// Release active input capture and nudge cursor inward from `edge` (optionally at `pos`).
     ReleaseCapture { edge: Edge, pos: Option<f32> },
+    /// Begin keyboard-only capture (Split Keyboard mode: mouse stays free locally).
+    BeginKeyboardCapture,
+    /// End keyboard-only capture cleanly.
+    EndKeyboardCapture,
     /// Begin emulating remote input, positioning cursor at `entry_edge` & normalized `pos` (0.0..=1.0).
     BeginEmulation { entry_edge: Edge, pos: f32 },
     /// End emulation and release all virtual keys/buttons.

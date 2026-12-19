@@ -64,6 +64,9 @@ pub enum WireMessage {
     /// Announces which edge the sender placed the receiver on, so the receiver
     /// automatically activates the opposite edge for zero-config 2-way flow.
     LinkEdge { my_edge: Edge },
+    /// Keyboard event forwarded in Split Keyboard mode (when keyboard and mouse are
+    /// attached to different PCs and keyboard follows the active cursor screen).
+    SplitKey { evdev: u32, pressed: bool },
 }
 
 fn compute_auth_tag(label: &[u8], secret: &str, a: &[u8; 16], b: &[u8; 16]) -> [u8; 32] {
@@ -448,6 +451,10 @@ mod tests {
             WireMessage::ClipboardPng(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]),
             WireMessage::LinkEdge {
                 my_edge: Edge::Right,
+            },
+            WireMessage::SplitKey {
+                evdev: 30,
+                pressed: true,
             },
             WireMessage::Leave { pos: 0.5 },
         ];

@@ -92,6 +92,9 @@ struct WaylandState {
 
     // Capture state
     capture: Option<ActiveCapture>,
+    kb_only_capture: bool,
+    kb_only_edge: Option<Edge>,
+    kb_only_inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     captured_keys: HashSet<u32>,
     capture_mods_depressed: u32,
     last_release_at: Instant,
@@ -109,6 +112,7 @@ struct WaylandState {
     emul_entry_edge: Edge,
     emul_barrier_edge: Option<Edge>,
     emul_on_entry_barrier: Option<f32>,
+    emul_pushback_accum: f64,
     emul_started_at: Instant,
     emul_x: f64,
     emul_y: f64,
@@ -140,6 +144,9 @@ impl WaylandState {
             barriers: HashMap::new(),
             surface_to_edge: HashMap::new(),
             capture: None,
+            kb_only_capture: false,
+            kb_only_edge: None,
+            kb_only_inhibitor: None,
             captured_keys: HashSet::new(),
             capture_mods_depressed: 0,
             last_release_at: Instant::now() - Duration::from_secs(5),
@@ -155,6 +162,7 @@ impl WaylandState {
             emul_entry_edge: Edge::Left,
             emul_barrier_edge: None,
             emul_on_entry_barrier: None,
+            emul_pushback_accum: 0.0,
             emul_started_at: Instant::now(),
             emul_x: 0.0,
             emul_y: 0.0,
@@ -222,8 +230,12 @@ impl WaylandState {
         if self.keymap_uploaded {
             return;
         }
-        let (Some(vk), Some(bytes)) = (&self.virtual_keyboard, &self.keymap_bytes) else {
+        let Some(vk) = &self.virtual_keyboard else {
             return;
+        };
+        let bytes: &[u8] = match &self.keymap_bytes {
+            Some(b) => b.as_slice(),
+            None => FALLBACK_XKB_KEYMAP,
         };
         if let Some(fd) = create_memfd_with_bytes("lan-flow-keymap", bytes) {
             vk.keymap(
@@ -238,6 +250,9 @@ impl WaylandState {
     fn rebuild_barriers(&mut self, qh: &QueueHandle<Self>) {
         let mut wanted: HashSet<Edge> = self.active_edges.iter().copied().collect();
         if let Some(e) = self.emul_barrier_edge {
+            wanted.insert(e);
+        }
+        if let Some(e) = self.kb_only_edge {
             wanted.insert(e);
         }
 
@@ -348,6 +363,9 @@ impl WaylandState {
     ) {
         if self.capture.is_some() {
             return;
+        }
+        if self.kb_only_capture {
+            self.end_keyboard_capture(qh);
         }
         let (Some(pointer), Some(barrier)) = (self.pointer.clone(), self.barriers.get(&edge)) else {
             return;
@@ -485,7 +503,65 @@ impl WaylandState {
         }
     }
 
+    fn begin_keyboard_capture(&mut self, qh: &QueueHandle<Self>) {
+        if self.capture.is_some() || self.kb_only_capture {
+            return;
+        }
+        let edge = self
+            .active_edges
+            .first()
+            .copied()
+            .unwrap_or(self.emul_entry_edge);
+        if !self.barriers.contains_key(&edge) {
+            self.kb_only_edge = Some(edge);
+            self.rebuild_barriers(qh);
+        } else {
+            self.kb_only_edge = Some(edge);
+        }
+        let Some(barrier) = self.barriers.get(&edge) else {
+            return;
+        };
+        barrier
+            .layer_surface
+            .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        barrier.surface.commit();
+
+        self.kb_only_inhibitor =
+            if let (Some(mgr), Some(seat)) = (&self.shortcuts_inhibit_mgr, &self.seat) {
+                Some(mgr.inhibit_shortcuts(&barrier.surface, seat, qh, ()))
+            } else {
+                None
+            };
+        self.captured_keys.clear();
+        self.capture_mods_depressed = 0;
+        self.kb_only_capture = true;
+    }
+
+    fn end_keyboard_capture(&mut self, qh: &QueueHandle<Self>) {
+        if !self.kb_only_capture {
+            return;
+        }
+        self.kb_only_capture = false;
+        if let Some(si) = self.kb_only_inhibitor.take() {
+            si.destroy();
+        }
+        if let Some(edge) = self.kb_only_edge.take() {
+            if let Some(barrier) = self.barriers.get(&edge) {
+                barrier
+                    .layer_surface
+                    .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+                barrier.surface.commit();
+            }
+            self.rebuild_barriers(qh);
+        }
+        self.captured_keys.clear();
+        self.capture_mods_depressed = 0;
+    }
+
     fn begin_emulation(&mut self, entry_edge: Edge, pos: f32, qh: &QueueHandle<Self>) {
+        if self.kb_only_capture {
+            self.end_keyboard_capture(qh);
+        }
         self.ensure_virtual_devices(qh);
         // Ensure a 1px overlay barrier exists on entry_edge so we get hardware-accurate
         // wl_pointer::Event::Enter return detection regardless of pointer acceleration or HiDPI.
@@ -509,6 +585,7 @@ impl WaylandState {
         self.emul_active = true;
         self.emul_entry_edge = entry_edge;
         self.emul_on_entry_barrier = None;
+        self.emul_pushback_accum = 0.0;
         self.emul_started_at = Instant::now();
         self.emul_x = x;
         self.emul_y = y;
@@ -525,6 +602,7 @@ impl WaylandState {
     fn end_emulation(&mut self, qh: &QueueHandle<Self>) {
         self.emul_active = false;
         self.emul_on_entry_barrier = None;
+        self.emul_pushback_accum = 0.0;
         self.release_all_emulated();
         if self.emul_barrier_edge.take().is_some() {
             self.rebuild_barriers(qh);
@@ -535,6 +613,7 @@ impl WaylandState {
         let entry_edge = self.emul_entry_edge;
         self.emul_active = false;
         self.emul_on_entry_barrier = None;
+        self.emul_pushback_accum = 0.0;
         self.last_release_at = Instant::now();
         self.release_all_emulated();
         // Step cursor cleanly off the 1px barrier so it won't bounce back into capture.
@@ -563,27 +642,32 @@ impl WaylandState {
         let next_y = self.emul_y + dy;
 
         if self.emul_started_at.elapsed() >= Duration::from_millis(160) {
-            let outward = match self.emul_entry_edge {
-                Edge::Left => dx < 0.0,
-                Edge::Right => dx > 0.0,
-                Edge::Top => dy < 0.0,
-                Edge::Bottom => dy > 0.0,
+            let outward_delta = match self.emul_entry_edge {
+                Edge::Left => if dx < 0.0 { -dx } else { 0.0 },
+                Edge::Right => if dx > 0.0 { dx } else { 0.0 },
+                Edge::Top => if dy < 0.0 { -dy } else { 0.0 },
+                Edge::Bottom => if dy > 0.0 { dy } else { 0.0 },
             };
-            // Primary trigger if pointer entered the 1px barrier during the 160ms grace period
-            // and is still pushing outward against it.
+            // Primary trigger: real Hyprland cursor is on the 1px overlay barrier AND user
+            // pushes outward >= 6px (prevents accidental exit when clicking a scrollbar or X button).
             if let Some(pos) = self.emul_on_entry_barrier {
-                if outward {
-                    self.finish_emulation_leave(pos, qh);
-                    return;
+                if outward_delta > 0.0 {
+                    self.emul_pushback_accum += outward_delta;
+                    if self.emul_pushback_accum >= 6.0 {
+                        self.finish_emulation_leave(pos, qh);
+                        return;
+                    }
+                } else {
+                    self.emul_pushback_accum = 0.0;
                 }
             }
 
             // Secondary dead-reckoning fallback (e.g. if an implicit drag grab suppressed barrier Enter).
             let crossed = match self.emul_entry_edge {
-                Edge::Left => next_x < min_x - 2.0 && dx < 0.0,
-                Edge::Right => next_x > max_x + 2.0 && dx > 0.0,
-                Edge::Top => next_y < min_y - 2.0 && dy < 0.0,
-                Edge::Bottom => next_y > max_y + 2.0 && dy > 0.0,
+                Edge::Left => next_x < min_x - 6.0 && dx < 0.0,
+                Edge::Right => next_x > max_x + 6.0 && dx > 0.0,
+                Edge::Top => next_y < min_y - 6.0 && dy < 0.0,
+                Edge::Bottom => next_y > max_y + 6.0 && dy > 0.0,
             };
             if crossed {
                 let w = (max_x - min_x).max(1.0);
@@ -676,12 +760,18 @@ impl WaylandState {
 
     fn emulate_key(&mut self, evdev: u32, pressed: bool, qh: &QueueHandle<Self>) {
         self.ensure_virtual_devices(qh);
+        if !self.keymap_uploaded {
+            return;
+        }
         if pressed {
-            self.emul_pressed_keys.insert(evdev);
-            if evdev == KEY_CAPSLOCK {
-                self.emul_locked_mods ^= 0x02;
-            } else if evdev == KEY_NUMLOCK {
-                self.emul_locked_mods ^= 0x10;
+            let newly_pressed = self.emul_pressed_keys.insert(evdev);
+            // Only flip lock state on fresh press (ignore Windows key-repeat WM_KEYDOWN).
+            if newly_pressed {
+                if evdev == KEY_CAPSLOCK {
+                    self.emul_locked_mods ^= 0x02;
+                } else if evdev == KEY_NUMLOCK {
+                    self.emul_locked_mods ^= 0x10;
+                }
             }
         } else {
             self.emul_pressed_keys.remove(&evdev);
@@ -948,11 +1038,19 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             capabilities: WEnum::Value(caps),
         } = event
         {
-            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(ptr) = state.pointer.take() {
+                ptr.release();
             }
-            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(kb) = state.keyboard.take() {
+                kb.release();
             }
         }
     }
@@ -1061,9 +1159,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                             }
                         }
                         state.emul_on_entry_barrier = Some(pos);
-                        if state.emul_started_at.elapsed() >= Duration::from_millis(160) {
-                            state.finish_emulation_leave(pos, qh);
-                        }
+                        state.emul_pushback_accum = 0.0;
                     }
                     return;
                 }
@@ -1113,6 +1209,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             wl_pointer::Event::Leave { surface, .. } => {
                 if state.surface_to_edge.get(&surface.id()) == Some(&state.emul_entry_edge) {
                     state.emul_on_entry_barrier = None;
+                    state.emul_pushback_accum = 0.0;
                 }
             }
             wl_pointer::Event::Button { button, state: st, .. } => {
@@ -1203,7 +1300,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
@@ -1234,7 +1331,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 // If compositor takes keyboard focus away from our barrier surface during capture
                 // (e.g. Super shortcut or popup), Wayland won't send Key(Released) for held keys —
                 // flush key-ups immediately so modifiers like Win/Super never stick on remote!
-                if state.capture.is_some() {
+                if state.capture.is_some() || state.kb_only_capture {
                     state.release_captured_keys_to_remote();
                     state.capture_mods_depressed = 0;
                 }
@@ -1244,14 +1341,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 state: key_state,
                 ..
             } => {
-                if let Some(cap) = &state.capture {
-                    let edge = cap.edge;
+                let cap_edge = state.capture.as_ref().map(|c| c.edge);
+                if cap_edge.is_some() || state.kb_only_capture {
                     let pressed =
                         matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
                     if pressed {
                         state.captured_keys.insert(key);
                         if is_emergency_release(&state.captured_keys) {
-                            state.release_capture(edge, None, true);
+                            if let Some(edge) = cap_edge {
+                                state.release_capture(edge, None, true);
+                            } else {
+                                state.end_keyboard_capture(qh);
+                            }
                             let _ = state.event_tx.send(PlatformEvent::EmergencyRelease);
                             return;
                         }
@@ -1273,7 +1374,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 if !state.emul_active {
                     state.emul_locked_mods = mods_locked;
                 }
-                if state.capture.is_some() {
+                if state.capture.is_some() || state.kb_only_capture {
                     let prev = state.capture_mods_depressed;
                     state.capture_mods_depressed = mods_depressed;
                     // If a compositor shortcut consumed a modifier key's release event (common
@@ -1412,6 +1513,12 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                         PlatformCommand::ReleaseCapture { edge, pos } => {
                             state.release_capture(edge, pos, true);
                         }
+                        PlatformCommand::BeginKeyboardCapture => {
+                            state.begin_keyboard_capture(&qh);
+                        }
+                        PlatformCommand::EndKeyboardCapture => {
+                            state.end_keyboard_capture(&qh);
+                        }
                         PlatformCommand::BeginEmulation { entry_edge, pos } => {
                             state.begin_emulation(entry_edge, pos, &qh);
                         }
@@ -1436,6 +1543,7 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                                 let e = cap.edge;
                                 state.release_capture(e, None, false);
                             }
+                            state.end_keyboard_capture(&qh);
                             state.release_all_emulated();
                             running = false;
                             break;
@@ -1516,3 +1624,81 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
         }),
     }
 }
+
+/// Verified minimal US QWERTY XKB v1 keymap used only if a compositor hasn't sent
+/// `wl_keyboard::Event::Keymap` yet (e.g. headless mode), preventing `NoKeymap` protocol errors.
+const FALLBACK_XKB_KEYMAP: &[u8] = concat!(
+    r#"xkb_keymap {
+xkb_keycodes "(unnamed)" {
+    minimum = 8;
+    maximum = 255;
+    <ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14; <AE06> = 15;
+    <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19; <AE11> = 20; <AE12> = 21; <BKSP> = 22;
+    <TAB> = 23; <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28; <AD06> = 29;
+    <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33; <AD11> = 34; <AD12> = 35; <RTRN> = 36;
+    <LCTL> = 37; <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42; <AC06> = 43;
+    <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49; <LFSH> = 50;
+    <BKSL> = 51; <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56; <AB06> = 57;
+    <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61; <RTSH> = 62; <LALT> = 64; <SPCE> = 65;
+    <CAPS> = 66; <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;
+    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
+    <RCTL> = 105; <RALT> = 108; <HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113;
+    <RGHT> = 114; <END> = 115; <DOWN> = 116; <PGDN> = 117; <INS> = 118; <DELE> = 119;
+    <LWIN> = 133; <RWIN> = 134;
+};
+xkb_types "(unnamed)" {
+    virtual_modifiers Alt,Super;
+    type "ONE_LEVEL" { modifiers= none; level_name[Level1]= "Any"; };
+    type "TWO_LEVEL" { modifiers= Shift; map[Shift]= Level2; level_name[Level1]= "Base"; level_name[Level2]= "Shift"; };
+    type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= Level2; map[Lock]= Level2; level_name[Level1]= "Base"; level_name[Level2]= "Caps"; };
+};
+xkb_compatibility "(unnamed)" {
+    virtual_modifiers Alt,Super;
+    interpret Shift_L { action= SetMods(modifiers=Shift); };
+    interpret Shift_R { action= SetMods(modifiers=Shift); };
+    interpret Control_L { action= SetMods(modifiers=Control); };
+    interpret Control_R { action= SetMods(modifiers=Control); };
+    interpret Alt_L { action= SetMods(modifiers=Mod1); };
+    interpret Alt_R { action= SetMods(modifiers=Mod1); };
+    interpret Super_L { action= SetMods(modifiers=Mod4); };
+    interpret Super_R { action= SetMods(modifiers=Mod4); };
+    interpret Caps_Lock { action= LockMods(modifiers=Lock); };
+};
+xkb_symbols "(unnamed)" {
+    key <ESC> { [ Escape ] };
+    key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, at ] }; key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] }; key <AE05> { [ 5, percent ] }; key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] }; key <AE08> { [ 8, asterisk ] }; key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] }; key <AE11> { [ minus, underscore ] }; key <AE12> { [ equal, plus ] };
+    key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab, ISO_Left_Tab ] };
+    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] }; key <AD04> { [ r, R ] };
+    key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] }; key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] };
+    key <AD09> { [ o, O ] }; key <AD10> { [ p, P ] }; key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] }; key <RTRN> { [ Return ] };
+    key <LCTL> { [ Control_L ] }; key <RCTL> { [ Control_R ] };
+    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] }; key <AC04> { [ f, F ] };
+    key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] }; key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] };
+    key <AC09> { [ l, L ] }; key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] };
+    key <TLDE> { [ grave, asciitilde ] }; key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] };
+    key <BKSL> { [ backslash, bar ] };
+    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] }; key <AB04> { [ v, V ] };
+    key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] }; key <AB07> { [ m, M ] };
+    key <AB08> { [ comma, less ] }; key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] };
+    key <LALT> { [ Alt_L ] }; key <RALT> { [ Alt_R ] }; key <SPCE> { [ space ] }; key <CAPS> { [ Caps_Lock ] };
+    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] }; key <FK04> { [ F4 ] };
+    key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] }; key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] };
+    key <FK09> { [ F9 ] }; key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };
+    key <HOME> { [ Home ] }; key <UP> { [ Up ] }; key <PGUP> { [ Prior ] }; key <LEFT> { [ Left ] };
+    key <RGHT> { [ Right ] }; key <END> { [ End ] }; key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] };
+    key <INS> { [ Insert ] }; key <DELE> { [ Delete ] };
+    key <LWIN> { [ Super_L ] }; key <RWIN> { [ Super_R ] };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Lock { <CAPS> };
+    modifier_map Control { <LCTL>, <RCTL> };
+    modifier_map Mod1 { <LALT>, <RALT> };
+    modifier_map Mod4 { <LWIN>, <RWIN> };
+};
+};"#,
+    "\0"
+)
+.as_bytes();

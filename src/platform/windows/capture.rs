@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -29,28 +30,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
     ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WHEEL_DELTA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_NOREMOVE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    XBUTTON1, XBUTTON2,
 };
 
 const WM_WAKE_CMD: u32 = WM_USER + 42;
 const WM_CAPTURE_UI: u32 = WM_USER + 43;
+const WM_REHOOK_AFTER_RESUME: u32 = WM_USER + 44;
 const TRAP_SIZE: i32 = 64;
 
 struct WinHookState {
     event_tx: mpsc::UnboundedSender<PlatformEvent>,
     thread_id: u32,
+    hmod: HINSTANCE,
     trap_hwnd: HWND,
+    mouse_hook: HHOOK,
+    kb_hook: HHOOK,
     raw_input_registered: bool,
     saw_raw_mouse_move: bool,
     using_raw_input: bool,
     trap_ready: bool,
     active_edges: Vec<Edge>,
     capturing_edge: Option<Edge>,
+    kb_only_capture: bool,
+    kb_only_origin: POINT,
     capture_center: POINT,
     capture_entry_pos: f32,
     capture_started_at: Instant,
@@ -64,20 +72,27 @@ impl WinHookState {
     fn new(
         event_tx: mpsc::UnboundedSender<PlatformEvent>,
         thread_id: u32,
+        hmod: HINSTANCE,
         trap_hwnd: HWND,
+        mouse_hook: HHOOK,
         raw_input_registered: bool,
     ) -> Self {
         let past = Instant::now() - Duration::from_secs(5);
         Self {
             event_tx,
             thread_id,
+            hmod,
             trap_hwnd,
+            mouse_hook,
+            kb_hook: null_mut(),
             raw_input_registered,
             saw_raw_mouse_move: false,
             using_raw_input: false,
             trap_ready: false,
             active_edges: Vec::new(),
             capturing_edge: None,
+            kb_only_capture: false,
+            kb_only_origin: POINT { x: 0, y: 0 },
             capture_center: POINT { x: 0, y: 0 },
             capture_entry_pos: 0.5,
             capture_started_at: past,
@@ -85,6 +100,80 @@ impl WinHookState {
             captured_keys: HashSet::new(),
             last_release_at: past,
             emulator: WindowsEmulator::new(),
+        }
+    }
+
+    /// Always install a fresh WH_KEYBOARD_LL when entering capture (full or split-keyboard)
+    /// so Windows LowLevelHooksTimeout / UAC / sleep-wake can NEVER leave the keyboard hook
+    /// silently dead while mouse capture continues working.
+    fn install_fresh_kb_hook(&mut self) {
+        if !self.kb_hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.kb_hook);
+            }
+            self.kb_hook = null_mut();
+        }
+        self.kb_hook =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), self.hmod, 0) };
+    }
+
+    fn remove_kb_hook(&mut self) {
+        if !self.kb_hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.kb_hook);
+            }
+            self.kb_hook = null_mut();
+        }
+    }
+
+    fn reinstall_hooks_after_resume(&mut self) {
+        if !self.mouse_hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.mouse_hook);
+            }
+            self.mouse_hook = null_mut();
+        }
+        self.mouse_hook =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), self.hmod, 0) };
+        self.raw_input_registered = register_raw_mouse(self.trap_hwnd);
+        if self.capturing_edge.is_some() || self.kb_only_capture {
+            self.install_fresh_kb_hook();
+        }
+    }
+
+    fn begin_kb_only_capture(&mut self) {
+        if self.capturing_edge.is_some() {
+            return;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        self.kb_only_origin = pt;
+        self.kb_only_capture = true;
+        self.captured_keys.clear();
+        self.install_fresh_kb_hook();
+    }
+
+    fn end_kb_only_capture(&mut self) {
+        if self.kb_only_capture {
+            self.kb_only_capture = false;
+            self.captured_keys.clear();
+            if self.capturing_edge.is_none() && self.thread_id != 0 {
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_CAPTURE_UI, 0, 0);
+                }
+            }
+        }
+    }
+
+    fn cleanup_hooks(&mut self) {
+        self.remove_kb_hook();
+        if !self.mouse_hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.mouse_hook);
+            }
+            self.mouse_hook = null_mut();
         }
     }
 
@@ -180,6 +269,21 @@ unsafe extern "system" fn trap_wnd_proc(
 ) -> LRESULT {
     if msg == WM_SETCURSOR {
         SetCursor(null_mut());
+        return 1;
+    }
+    if msg == WM_POWERBROADCAST {
+        let ev = wparam as u32;
+        if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+            HOOK_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    if st.thread_id != 0 {
+                        unsafe {
+                            PostThreadMessageW(st.thread_id, WM_REHOOK_AFTER_RESUME, 0, 0);
+                        }
+                    }
+                }
+            });
+        }
         return 1;
     }
     if msg == WM_INPUT {
@@ -302,6 +406,21 @@ unsafe extern "system" fn mouse_hook_proc(
 
             let msg = wparam as u32;
             if st.capturing_edge.is_none() {
+                // If in Split Keyboard mode (Windows keyboard following Linux cursor), any
+                // deliberate local mouse movement (>16px) or click immediately returns the
+                // Windows keyboard back to Windows locally.
+                if st.kb_only_capture {
+                    let local_mouse_activity = matches!(
+                        msg,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                    ) || (msg == WM_MOUSEMOVE
+                        && ((ms.pt.x - st.kb_only_origin.x).abs() > 16
+                            || (ms.pt.y - st.kb_only_origin.y).abs() > 16));
+                    if local_mouse_activity {
+                        st.end_kb_only_capture();
+                        let _ = st.event_tx.send(PlatformEvent::KeyboardCaptureReleased);
+                    }
+                }
                 // Idle: check if cursor hit any active peer edge.
                 if msg == WM_MOUSEMOVE
                     && !st.active_edges.is_empty()
@@ -483,6 +602,31 @@ unsafe extern "system" fn mouse_hook_proc(
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
+fn resolve_win_key_evdev(scan: u16, vk: u32, extended: bool) -> Option<u32> {
+    win_to_evdev(scan, extended)
+        .or_else(|| win_vk_to_modifier_evdev(vk))
+        .or_else(|| {
+            // Fallback via MapVirtualKeyW for external USB/Bluetooth/60% keyboards that
+            // occasionally emit scanCode=0 or non-standard extended bits.
+            let vsc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            if vsc != 0 {
+                let sc = (vsc & 0xFF) as u16;
+                let hi = (vsc >> 8) & 0xFF;
+                let ext = hi == 0xE0 || hi == 0xE1;
+                win_to_evdev(sc, ext).or_else(|| win_to_evdev(sc, !ext))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if scan != 0 {
+                win_to_evdev(scan, !extended)
+            } else {
+                None
+            }
+        })
+}
+
 unsafe extern "system" fn keyboard_hook_proc(
     code: i32,
     wparam: WPARAM,
@@ -507,25 +651,27 @@ unsafe extern "system" fn keyboard_hook_proc(
             }
 
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
-            let evdev = win_to_evdev(kb.scanCode as u16, extended)
-                .or_else(|| win_vk_to_modifier_evdev(kb.vkCode));
+            let evdev = resolve_win_key_evdev(kb.scanCode as u16, kb.vkCode, extended);
 
-            let Some(edge) = st.capturing_edge else {
-                // Not capturing: if the user physically released a key on Windows, clear any
-                // pending emulator release retry for that key.
+            let full_edge = st.capturing_edge;
+            if full_edge.is_none() && !st.kb_only_capture {
                 if released {
                     if let Some(evdev) = evdev {
                         st.emulator.on_physical_key_up(evdev);
                     }
                 }
                 return false;
-            };
+            }
 
             if let Some(evdev) = evdev {
                 if pressed {
                     st.captured_keys.insert(evdev);
                     if is_emergency_release(&st.captured_keys) {
-                        st.release_capture(edge, None, true);
+                        if let Some(edge) = full_edge {
+                            st.release_capture(edge, None, true);
+                        } else {
+                            st.end_kb_only_capture();
+                        }
                         let _ = st.event_tx.send(PlatformEvent::EmergencyRelease);
                         return true;
                     }
@@ -575,7 +721,14 @@ fn process_commands(cmd_rx: &mut mpsc::UnboundedReceiver<PlatformCommand>) -> bo
                 PlatformCommand::ReleaseCapture { edge, pos } => {
                     st.release_capture(edge, pos, true);
                 }
+                PlatformCommand::BeginKeyboardCapture => {
+                    st.begin_kb_only_capture();
+                }
+                PlatformCommand::EndKeyboardCapture => {
+                    st.end_kb_only_capture();
+                }
                 PlatformCommand::BeginEmulation { entry_edge, pos } => {
+                    st.end_kb_only_capture();
                     st.emulator.begin(entry_edge, pos);
                 }
                 PlatformCommand::EndEmulation => {
@@ -604,6 +757,7 @@ fn process_commands(cmd_rx: &mut mpsc::UnboundedReceiver<PlatformCommand>) -> bo
                     if let Some(e) = st.capturing_edge {
                         st.release_capture(e, None, false);
                     }
+                    st.end_kb_only_capture();
                     st.hide_trap();
                     st.emulator.release_all(true);
                     keep_running = false;
@@ -634,24 +788,23 @@ pub fn spawn_windows_backend() -> PlatformHandle {
 
             let trap_hwnd = create_cursor_trap_window();
             let raw_ok = register_raw_mouse(trap_hwnd);
+            let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let mouse_hook: HHOOK =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0) };
 
             HOOK_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(WinHookState::new(
                     event_tx.clone(),
                     tid,
+                    hmod,
                     trap_hwnd,
+                    mouse_hook,
                     raw_ok,
                 ));
             });
 
-            let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-            let mouse_hook: HHOOK =
-                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0) };
-            let kb_hook: HHOOK =
-                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0) };
-
             let vs = virtual_screen_bounds();
-            if mouse_hook.is_null() || kb_hook.is_null() {
+            if mouse_hook.is_null() {
                 let _ = event_tx.send(PlatformEvent::Error(
                     "Failed to install Windows input hooks (try running without elevation mismatch)"
                         .into(),
@@ -686,9 +839,19 @@ pub fn spawn_windows_backend() -> PlatformHandle {
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             if msg.wParam == 1 && st.capturing_edge.is_some() {
                                 st.show_trap();
+                                st.install_fresh_kb_hook();
                             } else {
                                 st.hide_trap();
+                                if st.capturing_edge.is_none() && !st.kb_only_capture {
+                                    st.remove_kb_hook();
+                                }
                             }
+                        }
+                    });
+                } else if msg.message == WM_REHOOK_AFTER_RESUME {
+                    HOOK_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.reinstall_hooks_after_resume();
                         }
                     });
                 } else if msg.message == WM_TIMER {
@@ -714,18 +877,15 @@ pub fn spawn_windows_backend() -> PlatformHandle {
                 unsafe { KillTimer(null_mut(), retry_timer) };
             }
 
-            if !mouse_hook.is_null() {
-                unsafe { UnhookWindowsHookEx(mouse_hook) };
-            }
-            if !kb_hook.is_null() {
-                unsafe { UnhookWindowsHookEx(kb_hook) };
-            }
+            HOOK_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.cleanup_hooks();
+                }
+                *cell.borrow_mut() = None;
+            });
             if !trap_hwnd.is_null() {
                 unsafe { DestroyWindow(trap_hwnd) };
             }
-            HOOK_STATE.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
         })
         .expect("failed to spawn windows backend thread");
 

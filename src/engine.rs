@@ -22,6 +22,12 @@ pub enum KvmMode {
         peer_name: String,
         edge: Edge,
     },
+    /// Split-device mode: mouse stays free on this PC while this PC's keyboard follows
+    /// the remote peer's active cursor.
+    KeyboardCapture {
+        peer_instance_id: String,
+        peer_name: String,
+    },
     Emulating {
         peer_instance_id: String,
         peer_name: String,
@@ -82,6 +88,7 @@ pub enum UiAction {
     },
     SetClipboardSync(bool),
     SetMouseSensitivity(f64),
+    SetSplitKeyboard(bool),
     ForceRelease,
     Shutdown,
 }
@@ -400,6 +407,10 @@ pub fn spawn_engine(
                 Some(ev) = platform.event_rx.recv() => {
                     match ev {
                         PlatformEvent::CaptureStarted { edge, pos } => {
+                            if let KvmMode::KeyboardCapture { ref peer_instance_id, .. } = mode {
+                                net.send_input(peer_instance_id, WireMessage::ReleaseAll);
+                                platform.send(PlatformCommand::EndKeyboardCapture);
+                            }
                             let connected = net.connected_peers();
                             if let Some(target) = find_connected_peer_for_edge(&config, &connected, &auto_edges, edge) {
                                 mode = KvmMode::Capturing {
@@ -440,17 +451,38 @@ pub fn spawn_engine(
                             }
                         }
                         PlatformEvent::Key { evdev, pressed } => {
-                            if let KvmMode::Capturing { ref peer_instance_id, .. } = mode {
-                                net.send_input(peer_instance_id, WireMessage::Key { evdev, pressed });
+                            match &mode {
+                                KvmMode::Capturing { peer_instance_id, .. } => {
+                                    net.send_input(peer_instance_id, WireMessage::Key { evdev, pressed });
+                                }
+                                KvmMode::KeyboardCapture { peer_instance_id, .. } => {
+                                    net.send_input(peer_instance_id, WireMessage::SplitKey { evdev, pressed });
+                                }
+                                _ => {}
+                            }
+                        }
+                        PlatformEvent::KeyboardCaptureReleased => {
+                            if let KvmMode::KeyboardCapture { peer_instance_id, peer_name } = std::mem::replace(&mut mode, KvmMode::Idle) {
+                                net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                push_log(&snap_ref, format!("Keyboard returned locally (from {peer_name})"));
+                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
                         }
                         PlatformEvent::EmergencyRelease => {
-                            if let KvmMode::Capturing { peer_instance_id, peer_name, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
-                                net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
-                                net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
-                                last_leave_sent_at = Instant::now();
-                                push_log(&snap_ref, format!("Emergency release from {peer_name}"));
-                                refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                            match std::mem::replace(&mut mode, KvmMode::Idle) {
+                                KvmMode::Capturing { peer_instance_id, peer_name, .. } => {
+                                    net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                    net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
+                                    last_leave_sent_at = Instant::now();
+                                    push_log(&snap_ref, format!("Emergency release from {peer_name}"));
+                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                                }
+                                KvmMode::KeyboardCapture { peer_instance_id, peer_name } => {
+                                    net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                    push_log(&snap_ref, format!("Released keyboard from {peer_name}"));
+                                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                                }
+                                _ => {}
                             }
                             platform.send(PlatformCommand::ReleaseAllEmulated { force_modifiers: true });
                         }
@@ -458,7 +490,16 @@ pub fn spawn_engine(
                             if let KvmMode::Emulating { peer_instance_id, peer_name, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
                                 net.send_input(&peer_instance_id, WireMessage::Leave { pos });
                                 last_leave_sent_at = Instant::now();
-                                push_log(&snap_ref, format!("Returned cursor to {peer_name}"));
+                                if config.split_keyboard {
+                                    mode = KvmMode::KeyboardCapture {
+                                        peer_instance_id,
+                                        peer_name: peer_name.clone(),
+                                    };
+                                    platform.send(PlatformCommand::BeginKeyboardCapture);
+                                    push_log(&snap_ref, format!("Returned cursor to {peer_name} (keyboard following)"));
+                                } else {
+                                    push_log(&snap_ref, format!("Returned cursor to {peer_name}"));
+                                }
                                 refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
                         }
@@ -524,6 +565,10 @@ pub fn spawn_engine(
                                     mode = KvmMode::Idle;
                                     platform.send(PlatformCommand::ReleaseCapture { edge: e, pos: None });
                                 }
+                                KvmMode::KeyboardCapture { peer_instance_id, .. } if peer_instance_id == &instance_id => {
+                                    mode = KvmMode::Idle;
+                                    platform.send(PlatformCommand::EndKeyboardCapture);
+                                }
                                 KvmMode::Emulating { peer_instance_id, .. } if peer_instance_id == &instance_id => {
                                     mode = KvmMode::Idle;
                                     platform.send(PlatformCommand::EndEmulation);
@@ -575,9 +620,16 @@ pub fn spawn_engine(
                                     refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
                                 WireMessage::Enter { edge, pos } => {
-                                    if let KvmMode::Capturing { peer_instance_id: old_peer, edge: ce, .. } = &mode {
-                                        net.send_input(old_peer, WireMessage::ReleaseAll);
-                                        platform.send(PlatformCommand::ReleaseCapture { edge: *ce, pos: None });
+                                    match &mode {
+                                        KvmMode::Capturing { peer_instance_id: old_peer, edge: ce, .. } => {
+                                            net.send_input(old_peer, WireMessage::ReleaseAll);
+                                            platform.send(PlatformCommand::ReleaseCapture { edge: *ce, pos: None });
+                                        }
+                                        KvmMode::KeyboardCapture { peer_instance_id: old_peer, .. } => {
+                                            net.send_input(old_peer, WireMessage::ReleaseAll);
+                                            platform.send(PlatformCommand::EndKeyboardCapture);
+                                        }
+                                        _ => {}
                                     }
                                     let peer_name = net
                                         .connected_peers()
@@ -600,6 +652,10 @@ pub fn spawn_engine(
                                             net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
                                             platform.send(PlatformCommand::ReleaseCapture { edge, pos: Some(pos) });
                                             push_log(&snap_ref, format!("Returned from {peer_name}"));
+                                        }
+                                        KvmMode::KeyboardCapture { peer_instance_id, .. } => {
+                                            net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                            platform.send(PlatformCommand::EndKeyboardCapture);
                                         }
                                         KvmMode::Emulating { .. } => {
                                             platform.send(PlatformCommand::EndEmulation);
@@ -642,6 +698,13 @@ pub fn spawn_engine(
                                     {
                                         last_leave_sent_at = Instant::now();
                                         net.send_input(&instance_id, WireMessage::Leave { pos: 0.5 });
+                                    }
+                                }
+                                WireMessage::SplitKey { evdev, pressed } => {
+                                    // Accept Split Keyboard input whenever this PC is the active screen
+                                    // (Idle or Emulating), without triggering stale-capture Leave.
+                                    if matches!(mode, KvmMode::Idle | KvmMode::Emulating { .. }) {
+                                        platform.send(PlatformCommand::EmulateKey { evdev, pressed });
                                     }
                                 }
                                 WireMessage::ReleaseAll => {
@@ -779,6 +842,17 @@ pub fn spawn_engine(
                             let _ = config.save_to(&config_path);
                             refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
+                        UiAction::SetSplitKeyboard(enabled) => {
+                            config.split_keyboard = enabled;
+                            let _ = config.save_to(&config_path);
+                            if !enabled {
+                                if let KvmMode::KeyboardCapture { peer_instance_id, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
+                                    net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                    platform.send(PlatformCommand::EndKeyboardCapture);
+                                }
+                            }
+                            refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
+                        }
                         UiAction::ForceRelease => {
                             match std::mem::replace(&mut mode, KvmMode::Idle) {
                                 KvmMode::Capturing { peer_instance_id, edge, .. } => {
@@ -786,6 +860,10 @@ pub fn spawn_engine(
                                     net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
                                     last_leave_sent_at = Instant::now();
                                     platform.send(PlatformCommand::ReleaseCapture { edge, pos: None });
+                                }
+                                KvmMode::KeyboardCapture { peer_instance_id, .. } => {
+                                    net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                    platform.send(PlatformCommand::EndKeyboardCapture);
                                 }
                                 KvmMode::Emulating { peer_instance_id, .. } => {
                                     net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
