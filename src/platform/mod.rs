@@ -32,8 +32,8 @@ pub enum PlatformEvent {
 pub enum PlatformCommand {
     /// Update edges that have active, connected peers (only these edges trigger capture).
     SetActiveEdges(Vec<Edge>),
-    /// Release active input capture and nudge cursor inward from `edge`.
-    ReleaseCapture { edge: Edge },
+    /// Release active input capture and nudge cursor inward from `edge` (optionally at `pos`).
+    ReleaseCapture { edge: Edge, pos: Option<f32> },
     /// Begin emulating remote input, positioning cursor at `entry_edge` & normalized `pos` (0.0..=1.0).
     BeginEmulation { entry_edge: Edge, pos: f32 },
     /// End emulation and release all virtual keys/buttons.
@@ -46,8 +46,12 @@ pub enum PlatformCommand {
     EmulateMouseScroll { dx: f64, dy: f64 },
     /// Emulate key press/release (Linux evdev keycode).
     EmulateKey { evdev: u32, pressed: bool },
-    /// Release all currently held virtual keys & mouse buttons.
-    ReleaseAllEmulated,
+    /// Release all currently held virtual keys & mouse buttons (when `force_modifiers` is true,
+    /// also unstick any OS modifier key currently reported down).
+    ReleaseAllEmulated {
+        #[allow(dead_code)]
+        force_modifiers: bool,
+    },
     /// Shut down platform thread cleanly.
     Shutdown,
 }

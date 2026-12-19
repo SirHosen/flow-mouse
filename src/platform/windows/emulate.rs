@@ -1,17 +1,20 @@
 use crate::config::Edge;
 use crate::keymap::{
-    evdev_to_win, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE,
+    evdev_to_win, is_modifier_evdev, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE,
+    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -19,6 +22,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const INJECTED_EXTRA_INFO: usize = 0x4C46_4C57; // "LFLW"
+
+const ALL_MODIFIER_EVDEVS: [u32; 8] = [
+    KEY_LEFTMETA,
+    KEY_RIGHTMETA,
+    KEY_LEFTCTRL,
+    KEY_RIGHTCTRL,
+    KEY_LEFTALT,
+    KEY_RIGHTALT,
+    KEY_LEFTSHIFT,
+    KEY_RIGHTSHIFT,
+];
+
+fn modifier_vk_info(evdev: u32) -> Option<(u16, u16, bool)> {
+    match evdev {
+        KEY_LEFTMETA => Some((VK_LWIN, 0x5B, true)),
+        KEY_RIGHTMETA => Some((VK_RWIN, 0x5C, true)),
+        KEY_LEFTCTRL => Some((VK_LCONTROL, 0x1D, false)),
+        KEY_RIGHTCTRL => Some((VK_RCONTROL, 0x1D, true)),
+        KEY_LEFTALT => Some((VK_LMENU, 0x38, false)),
+        KEY_RIGHTALT => Some((VK_RMENU, 0x38, true)),
+        KEY_LEFTSHIFT => Some((VK_LSHIFT, 0x2A, false)),
+        KEY_RIGHTSHIFT => Some((VK_RSHIFT, 0x36, false)),
+        _ => None,
+    }
+}
+
+fn is_vk_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct VirtualScreen {
@@ -47,6 +79,10 @@ pub struct WindowsEmulator {
     pushback_accum: f64,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u32>,
+    /// Modifiers injected down during emulation so we can verify Windows actually released them.
+    injected_modifiers: HashSet<u32>,
+    /// Key-ups rejected by UIPI (e.g. Win+V clipboard overlay / UAC) to retry automatically.
+    pending_key_releases: HashMap<u32, Instant>,
 }
 
 impl WindowsEmulator {
@@ -60,22 +96,34 @@ impl WindowsEmulator {
             pushback_accum: 0.0,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            injected_modifiers: HashSet::new(),
+            pending_key_releases: HashMap::new(),
         }
     }
 
+    pub fn has_pending_releases(&self) -> bool {
+        !self.pending_key_releases.is_empty()
+    }
+
+    pub fn on_physical_key_up(&mut self, evdev: u32) {
+        self.pending_key_releases.remove(&evdev);
+        self.injected_modifiers.remove(&evdev);
+    }
+
     pub fn begin(&mut self, entry_edge: Edge, pos: f32) {
+        self.flush_pending_releases();
         let vs = virtual_screen_bounds();
         let p = pos.clamp(0.0, 1.0) as f64;
         let (x, y) = match entry_edge {
-            Edge::Left => (vs.x + 4, vs.y + (p * (vs.h - 1) as f64).round() as i32),
+            Edge::Left => (vs.x + 8, vs.y + (p * (vs.h - 1) as f64).round() as i32),
             Edge::Right => (
-                vs.x + vs.w - 5,
+                vs.x + vs.w - 9,
                 vs.y + (p * (vs.h - 1) as f64).round() as i32,
             ),
-            Edge::Top => (vs.x + (p * (vs.w - 1) as f64).round() as i32, vs.y + 4),
+            Edge::Top => (vs.x + (p * (vs.w - 1) as f64).round() as i32, vs.y + 8),
             Edge::Bottom => (
                 vs.x + (p * (vs.w - 1) as f64).round() as i32,
-                vs.y + vs.h - 5,
+                vs.y + vs.h - 9,
             ),
         };
         unsafe {
@@ -91,12 +139,15 @@ impl WindowsEmulator {
 
     pub fn end(&mut self) {
         self.active = false;
-        self.release_all();
+        self.release_all(false);
     }
 
     /// Emulate relative mouse movement. Returns `Some(normalized_pos)` if the cursor pushed
     /// back past the entry edge and control should return to the host.
     pub fn mouse_move(&mut self, dx: f64, dy: f64) -> Option<f32> {
+        if !self.pending_key_releases.is_empty() {
+            self.flush_pending_releases();
+        }
         self.rem_dx += dx;
         self.rem_dy += dy;
         let ix = self.rem_dx.trunc() as i32;
@@ -147,7 +198,7 @@ impl WindowsEmulator {
                 };
                 self.active = false;
                 self.pushback_accum = 0.0;
-                self.release_all();
+                self.release_all(false);
                 return Some(pos);
             }
         } else {
@@ -217,40 +268,156 @@ impl WindowsEmulator {
     }
 
     pub fn key(&mut self, evdev: u32, pressed: bool) {
-        let Some(sc) = evdev_to_win(evdev) else {
-            return;
-        };
+        if !self.pending_key_releases.is_empty() {
+            self.flush_pending_releases();
+        }
         if pressed {
+            self.pending_key_releases.remove(&evdev);
             self.pressed_keys.insert(evdev);
+            if modifier_vk_info(evdev).is_some() {
+                self.injected_modifiers.insert(evdev);
+            }
+            let _ = inject_evdev_key(evdev, true);
         } else {
             self.pressed_keys.remove(&evdev);
+            let sent = inject_evdev_key(evdev, false);
+            let still_down = modifier_vk_info(evdev).is_some_and(|(vk, _, _)| is_vk_down(vk));
+            if !sent || still_down {
+                self.pending_key_releases
+                    .entry(evdev)
+                    .or_insert_with(Instant::now);
+            } else {
+                self.pending_key_releases.remove(&evdev);
+                self.injected_modifiers.remove(&evdev);
+            }
         }
-        let mut flags = KEYEVENTF_SCANCODE;
-        if sc.extended {
+    }
+
+    pub fn flush_pending_releases(&mut self) {
+        if self.pending_key_releases.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pending: Vec<(u32, Instant)> = self
+            .pending_key_releases
+            .iter()
+            .map(|(&k, &t)| (k, t))
+            .collect();
+        for (evdev, started) in pending {
+            if now.duration_since(started) > Duration::from_secs(15) {
+                self.pending_key_releases.remove(&evdev);
+                continue;
+            }
+            if let Some((vk, _, _)) = modifier_vk_info(evdev) {
+                if !is_vk_down(vk) {
+                    self.pending_key_releases.remove(&evdev);
+                    self.injected_modifiers.remove(&evdev);
+                    continue;
+                }
+            }
+            let sent = inject_evdev_key(evdev, false);
+            let still_down = modifier_vk_info(evdev).is_some_and(|(vk, _, _)| is_vk_down(vk));
+            if sent && !still_down {
+                self.pending_key_releases.remove(&evdev);
+                self.injected_modifiers.remove(&evdev);
+            }
+        }
+    }
+
+    pub fn release_all(&mut self, force_modifiers: bool) {
+        let buttons: Vec<u32> = self.pressed_buttons.drain().collect();
+        for b in buttons {
+            self.mouse_button(b, false);
+        }
+        // Release non-modifiers first, then modifiers, so Windows never sees a dangling combo.
+        let mut non_mods = Vec::new();
+        let mut mods = Vec::new();
+        for k in self.pressed_keys.drain() {
+            if is_modifier_evdev(k) {
+                mods.push(k);
+            } else {
+                non_mods.push(k);
+            }
+        }
+        for k in non_mods.into_iter().chain(mods) {
+            let sent = inject_evdev_key(k, false);
+            let still_down = modifier_vk_info(k).is_some_and(|(vk, _, _)| is_vk_down(vk));
+            if !sent || still_down {
+                self.pending_key_releases
+                    .entry(k)
+                    .or_insert_with(Instant::now);
+            } else {
+                self.pending_key_releases.remove(&k);
+                self.injected_modifiers.remove(&k);
+            }
+        }
+
+        // Verify Windows didn't leave any injected modifier (especially VK_LWIN) stuck down.
+        let check_mods: Vec<u32> = if force_modifiers {
+            ALL_MODIFIER_EVDEVS.to_vec()
+        } else {
+            self.injected_modifiers.iter().copied().collect()
+        };
+        for m in check_mods {
+            if let Some((vk, _, _)) = modifier_vk_info(m) {
+                if is_vk_down(vk) {
+                    let sent = inject_evdev_key(m, false);
+                    if !sent || is_vk_down(vk) {
+                        self.pending_key_releases
+                            .entry(m)
+                            .or_insert_with(Instant::now);
+                    } else {
+                        self.pending_key_releases.remove(&m);
+                        self.injected_modifiers.remove(&m);
+                    }
+                } else {
+                    self.pending_key_releases.remove(&m);
+                    self.injected_modifiers.remove(&m);
+                }
+            }
+        }
+
+        self.flush_pending_releases();
+    }
+}
+
+fn inject_evdev_key(evdev: u32, pressed: bool) -> bool {
+    if let Some((vk, scan, extended)) = modifier_vk_info(evdev) {
+        // Explicit wVk + wScan for modifiers guarantees Windows updates VK_LWIN/VK_RWIN/etc.
+        // reliably in its shell hotkey and async key state tables.
+        let mut flags = 0u32;
+        if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         if !pressed {
             flags |= KEYEVENTF_KEYUP;
         }
-        send_key_input(KEYBDINPUT {
-            wVk: 0,
-            wScan: sc.code,
+        return send_key_input(KEYBDINPUT {
+            wVk: vk,
+            wScan: scan,
             dwFlags: flags,
             time: 0,
             dwExtraInfo: INJECTED_EXTRA_INFO,
         });
     }
 
-    pub fn release_all(&mut self) {
-        let buttons: Vec<u32> = self.pressed_buttons.drain().collect();
-        for b in buttons {
-            self.mouse_button(b, false);
-        }
-        let keys: Vec<u32> = self.pressed_keys.drain().collect();
-        for k in keys {
-            self.key(k, false);
-        }
+    let Some(sc) = evdev_to_win(evdev) else {
+        return true;
+    };
+    let mut flags = KEYEVENTF_SCANCODE;
+    if sc.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
     }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    send_key_input(KEYBDINPUT {
+        wVk: 0,
+        wScan: sc.code,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: INJECTED_EXTRA_INFO,
+    })
 }
 
 fn send_mouse_input(mi: MOUSEINPUT) {
@@ -263,12 +430,10 @@ fn send_mouse_input(mi: MOUSEINPUT) {
     }
 }
 
-fn send_key_input(ki: KEYBDINPUT) {
+fn send_key_input(ki: KEYBDINPUT) -> bool {
     let input = INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki },
     };
-    unsafe {
-        SendInput(1, &input, size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) > 0 }
 }

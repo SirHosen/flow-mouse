@@ -199,6 +199,38 @@ pub fn win_to_evdev(scancode: u16, extended: bool) -> Option<u32> {
         .map(|&(e, _, _)| e)
 }
 
+/// Fallback mapping from Windows virtual key (`KBDLLHOOKSTRUCT::vkCode`) to Linux evdev
+/// for modifier keys when hardware scancode/extended flags vary on laptop keyboards.
+#[allow(dead_code)]
+pub fn win_vk_to_modifier_evdev(vk: u32) -> Option<u32> {
+    match vk {
+        0x5B => Some(KEY_LEFTMETA),   // VK_LWIN
+        0x5C => Some(KEY_RIGHTMETA),  // VK_RWIN
+        0xA0 => Some(KEY_LEFTSHIFT),  // VK_LSHIFT
+        0xA1 => Some(KEY_RIGHTSHIFT), // VK_RSHIFT
+        0xA2 => Some(KEY_LEFTCTRL),   // VK_LCONTROL
+        0xA3 => Some(KEY_RIGHTCTRL),  // VK_RCONTROL
+        0xA4 => Some(KEY_LEFTALT),    // VK_LMENU
+        0xA5 => Some(KEY_RIGHTALT),   // VK_RMENU
+        _ => None,
+    }
+}
+
+/// Returns true if `evdev` is one of the 8 standard modifier keys (Shift/Ctrl/Alt/Meta).
+pub fn is_modifier_evdev(evdev: u32) -> bool {
+    matches!(
+        evdev,
+        KEY_LEFTSHIFT
+            | KEY_RIGHTSHIFT
+            | KEY_LEFTCTRL
+            | KEY_RIGHTCTRL
+            | KEY_LEFTALT
+            | KEY_RIGHTALT
+            | KEY_LEFTMETA
+            | KEY_RIGHTMETA
+    )
+}
+
 /// Check if the currently pressed evdev key set matches any emergency release chord:
 /// - Left Ctrl + Right Ctrl
 /// - Ctrl + Alt + Backspace
@@ -250,5 +282,25 @@ mod tests {
         s.insert(KEY_LEFTSHIFT);
         s.insert(KEY_F12);
         assert!(is_emergency_release(&s));
+    }
+
+    #[test]
+    fn modifier_helpers_cover_all_eight_modifiers() {
+        let mods = [
+            (0x5B, KEY_LEFTMETA),
+            (0x5C, KEY_RIGHTMETA),
+            (0xA0, KEY_LEFTSHIFT),
+            (0xA1, KEY_RIGHTSHIFT),
+            (0xA2, KEY_LEFTCTRL),
+            (0xA3, KEY_RIGHTCTRL),
+            (0xA4, KEY_LEFTALT),
+            (0xA5, KEY_RIGHTALT),
+        ];
+        for (vk, evdev) in mods {
+            assert_eq!(win_vk_to_modifier_evdev(vk), Some(evdev));
+            assert!(is_modifier_evdev(evdev));
+        }
+        assert_eq!(win_vk_to_modifier_evdev(0x41), None);
+        assert!(!is_modifier_evdev(30)); // KEY_A
     }
 }

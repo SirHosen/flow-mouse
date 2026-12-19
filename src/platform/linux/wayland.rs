@@ -1,7 +1,7 @@
 use crate::config::Edge;
 use crate::keymap::{
-    is_emergency_release, KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
-    KEY_NUMLOCK, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT,
+    is_emergency_release, is_modifier_evdev, KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA,
+    KEY_LEFTSHIFT, KEY_NUMLOCK, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
 use crate::platform::{PlatformCommand, PlatformEvent, PlatformHandle};
 use std::collections::{HashMap, HashSet};
@@ -93,6 +93,7 @@ struct WaylandState {
     // Capture state
     capture: Option<ActiveCapture>,
     captured_keys: HashSet<u32>,
+    capture_mods_depressed: u32,
     last_release_at: Instant,
     scroll_v120: i32,
     scroll_h120: i32,
@@ -106,6 +107,8 @@ struct WaylandState {
     keymap_uploaded: bool,
     emul_active: bool,
     emul_entry_edge: Edge,
+    emul_barrier_edge: Option<Edge>,
+    emul_on_entry_barrier: Option<f32>,
     emul_started_at: Instant,
     emul_x: f64,
     emul_y: f64,
@@ -138,6 +141,7 @@ impl WaylandState {
             surface_to_edge: HashMap::new(),
             capture: None,
             captured_keys: HashSet::new(),
+            capture_mods_depressed: 0,
             last_release_at: Instant::now() - Duration::from_secs(5),
             scroll_v120: 0,
             scroll_h120: 0,
@@ -149,6 +153,8 @@ impl WaylandState {
             keymap_uploaded: false,
             emul_active: false,
             emul_entry_edge: Edge::Left,
+            emul_barrier_edge: None,
+            emul_on_entry_barrier: None,
             emul_started_at: Instant::now(),
             emul_x: 0.0,
             emul_y: 0.0,
@@ -230,7 +236,10 @@ impl WaylandState {
     }
 
     fn rebuild_barriers(&mut self, qh: &QueueHandle<Self>) {
-        let wanted: HashSet<Edge> = self.active_edges.iter().copied().collect();
+        let mut wanted: HashSet<Edge> = self.active_edges.iter().copied().collect();
+        if let Some(e) = self.emul_barrier_edge {
+            wanted.insert(e);
+        }
 
         // Remove unneeded barriers
         let to_remove: Vec<Edge> = self
@@ -241,7 +250,7 @@ impl WaylandState {
             .collect();
         for edge in to_remove {
             if self.capture.as_ref().is_some_and(|c| c.edge == edge) {
-                self.release_capture(edge, false);
+                self.release_capture(edge, None, false);
             }
             if let Some(b) = self.barriers.remove(&edge) {
                 self.surface_to_edge.remove(&b.surface.id());
@@ -260,7 +269,8 @@ impl WaylandState {
             return;
         };
 
-        for edge in self.active_edges.clone() {
+        let wanted_list: Vec<Edge> = wanted.into_iter().collect();
+        for edge in wanted_list {
             if self.barriers.contains_key(&edge) {
                 continue;
             }
@@ -376,6 +386,7 @@ impl WaylandState {
             };
 
         self.captured_keys.clear();
+        self.capture_mods_depressed = 0;
         self.scroll_v120 = 0;
         self.scroll_h120 = 0;
         self.scroll_v_cont = 0.0;
@@ -392,7 +403,41 @@ impl WaylandState {
             .send(PlatformEvent::CaptureStarted { edge, pos });
     }
 
-    fn release_capture(&mut self, edge: Edge, nudge: bool) {
+    fn release_captured_keys_to_remote(&mut self) {
+        if self.captured_keys.is_empty() {
+            return;
+        }
+        let mut non_mods = Vec::new();
+        let mut mods = Vec::new();
+        for k in self.captured_keys.drain() {
+            if is_modifier_evdev(k) {
+                mods.push(k);
+            } else {
+                non_mods.push(k);
+            }
+        }
+        for evdev in non_mods.into_iter().chain(mods) {
+            let _ = self
+                .event_tx
+                .send(PlatformEvent::Key { evdev, pressed: false });
+        }
+    }
+
+    fn nudge_inward_from(&self, edge: Edge, px: f64) {
+        if let Some(vp) = &self.virtual_pointer {
+            let (dx, dy) = match edge {
+                Edge::Left => (px, 0.0),
+                Edge::Right => (-px, 0.0),
+                Edge::Top => (0.0, px),
+                Edge::Bottom => (0.0, -px),
+            };
+            let t = self.time_ms();
+            vp.motion(t, dx, dy);
+            vp.frame();
+        }
+    }
+
+    fn release_capture(&mut self, edge: Edge, exit_pos: Option<f32>, nudge: bool) {
         if let Some(cap) = self.capture.take() {
             if let Some(lp) = cap.locked_pointer {
                 lp.destroy();
@@ -410,20 +455,31 @@ impl WaylandState {
                 barrier.surface.commit();
             }
             self.captured_keys.clear();
+            self.capture_mods_depressed = 0;
             self.last_release_at = Instant::now();
 
-            // Nudge cursor gently inward so it leaves the 1px edge barrier cleanly.
+            // Place cursor cleanly inward from the 1px edge barrier (at exact exit_pos if known).
             if nudge {
-                if let Some(vp) = &self.virtual_pointer {
-                    let (dx, dy) = match edge {
-                        Edge::Left => (14.0, 0.0),
-                        Edge::Right => (-14.0, 0.0),
-                        Edge::Top => (0.0, 14.0),
-                        Edge::Bottom => (0.0, -14.0),
-                    };
-                    let t = self.time_ms();
-                    vp.motion(t, dx, dy);
-                    vp.frame();
+                if let Some(pos) = exit_pos {
+                    if let Some(vp) = &self.virtual_pointer {
+                        let (min_x, min_y, max_x, max_y) = self.desktop_bounds();
+                        let w = (max_x - min_x).max(1.0);
+                        let h = (max_y - min_y).max(1.0);
+                        let p = pos.clamp(0.0, 1.0) as f64;
+                        let (x, y) = match edge {
+                            Edge::Left => (min_x + 14.0, min_y + p * h),
+                            Edge::Right => (max_x - 14.0, min_y + p * h),
+                            Edge::Top => (min_x + p * w, min_y + 14.0),
+                            Edge::Bottom => (min_x + p * w, max_y - 14.0),
+                        };
+                        let t = self.time_ms();
+                        let abs_x = ((x - min_x).clamp(0.0, w)) as u32;
+                        let abs_y = ((y - min_y).clamp(0.0, h)) as u32;
+                        vp.motion_absolute(t, abs_x, abs_y, w as u32, h as u32);
+                        vp.frame();
+                    }
+                } else {
+                    self.nudge_inward_from(edge, 14.0);
                 }
             }
         }
@@ -431,20 +487,28 @@ impl WaylandState {
 
     fn begin_emulation(&mut self, entry_edge: Edge, pos: f32, qh: &QueueHandle<Self>) {
         self.ensure_virtual_devices(qh);
+        // Ensure a 1px overlay barrier exists on entry_edge so we get hardware-accurate
+        // wl_pointer::Event::Enter return detection regardless of pointer acceleration or HiDPI.
+        if !self.barriers.contains_key(&entry_edge) {
+            self.emul_barrier_edge = Some(entry_edge);
+            self.rebuild_barriers(qh);
+        }
+
         let (min_x, min_y, max_x, max_y) = self.desktop_bounds();
         let w = (max_x - min_x).max(1.0);
         let h = (max_y - min_y).max(1.0);
         let p = (pos.clamp(0.0, 1.0)) as f64;
 
         let (x, y) = match entry_edge {
-            Edge::Left => (min_x + 4.0, min_y + p * h),
-            Edge::Right => (max_x - 4.0, min_y + p * h),
-            Edge::Top => (min_x + p * w, min_y + 4.0),
-            Edge::Bottom => (min_x + p * w, max_y - 4.0),
+            Edge::Left => (min_x + 12.0, min_y + p * h),
+            Edge::Right => (max_x - 12.0, min_y + p * h),
+            Edge::Top => (min_x + p * w, min_y + 12.0),
+            Edge::Bottom => (min_x + p * w, max_y - 12.0),
         };
 
         self.emul_active = true;
         self.emul_entry_edge = entry_edge;
+        self.emul_on_entry_barrier = None;
         self.emul_started_at = Instant::now();
         self.emul_x = x;
         self.emul_y = y;
@@ -458,12 +522,32 @@ impl WaylandState {
         }
     }
 
-    fn end_emulation(&mut self) {
+    fn end_emulation(&mut self, qh: &QueueHandle<Self>) {
         self.emul_active = false;
+        self.emul_on_entry_barrier = None;
         self.release_all_emulated();
+        if self.emul_barrier_edge.take().is_some() {
+            self.rebuild_barriers(qh);
+        }
     }
 
-    fn emulate_mouse_move(&mut self, dx: f64, dy: f64) {
+    fn finish_emulation_leave(&mut self, pos: f32, qh: &QueueHandle<Self>) {
+        let entry_edge = self.emul_entry_edge;
+        self.emul_active = false;
+        self.emul_on_entry_barrier = None;
+        self.last_release_at = Instant::now();
+        self.release_all_emulated();
+        // Step cursor cleanly off the 1px barrier so it won't bounce back into capture.
+        self.nudge_inward_from(entry_edge, 14.0);
+        if self.emul_barrier_edge.take().is_some() {
+            self.rebuild_barriers(qh);
+        }
+        let _ = self
+            .event_tx
+            .send(PlatformEvent::EmulationEdgeLeave { pos });
+    }
+
+    fn emulate_mouse_move(&mut self, dx: f64, dy: f64, qh: &QueueHandle<Self>) {
         if let Some(vp) = &self.virtual_pointer {
             let t = self.time_ms();
             vp.motion(t, dx, dy);
@@ -479,6 +563,22 @@ impl WaylandState {
         let next_y = self.emul_y + dy;
 
         if self.emul_started_at.elapsed() >= Duration::from_millis(160) {
+            let outward = match self.emul_entry_edge {
+                Edge::Left => dx < 0.0,
+                Edge::Right => dx > 0.0,
+                Edge::Top => dy < 0.0,
+                Edge::Bottom => dy > 0.0,
+            };
+            // Primary trigger if pointer entered the 1px barrier during the 160ms grace period
+            // and is still pushing outward against it.
+            if let Some(pos) = self.emul_on_entry_barrier {
+                if outward {
+                    self.finish_emulation_leave(pos, qh);
+                    return;
+                }
+            }
+
+            // Secondary dead-reckoning fallback (e.g. if an implicit drag grab suppressed barrier Enter).
             let crossed = match self.emul_entry_edge {
                 Edge::Left => next_x < min_x - 2.0 && dx < 0.0,
                 Edge::Right => next_x > max_x + 2.0 && dx > 0.0,
@@ -492,11 +592,7 @@ impl WaylandState {
                     Edge::Left | Edge::Right => ((self.emul_y - min_y) / h).clamp(0.0, 1.0) as f32,
                     Edge::Top | Edge::Bottom => ((self.emul_x - min_x) / w).clamp(0.0, 1.0) as f32,
                 };
-                self.emul_active = false;
-                self.release_all_emulated();
-                let _ = self
-                    .event_tx
-                    .send(PlatformEvent::EmulationEdgeLeave { pos });
+                self.finish_emulation_leave(pos, qh);
                 return;
             }
         }
@@ -924,8 +1020,54 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_x,
                 surface_y,
             } => {
-                if state.emul_active
-                    || state.capture.is_some()
+                if state.emul_active {
+                    // Hardware-accurate return-to-host detection: the instant Hyprland's real
+                    // cursor touches the 1px overlay barrier on emul_entry_edge, sync position
+                    // and return control back to the remote host (immune to pointer acceleration
+                    // or HiDPI scaling drift).
+                    if state.surface_to_edge.get(&surface.id()) == Some(&state.emul_entry_edge) {
+                        let edge = state.emul_entry_edge;
+                        let pos = if let Some(b) = state.barriers.get(&edge) {
+                            match edge {
+                                Edge::Left | Edge::Right => {
+                                    (surface_y / b.height.max(1) as f64).clamp(0.0, 1.0) as f32
+                                }
+                                Edge::Top | Edge::Bottom => {
+                                    (surface_x / b.width.max(1) as f64).clamp(0.0, 1.0) as f32
+                                }
+                            }
+                        } else {
+                            0.5
+                        };
+                        let (min_x, min_y, max_x, max_y) = state.desktop_bounds();
+                        let w = (max_x - min_x).max(1.0);
+                        let h = (max_y - min_y).max(1.0);
+                        match edge {
+                            Edge::Left => {
+                                state.emul_x = min_x;
+                                state.emul_y = min_y + pos as f64 * h;
+                            }
+                            Edge::Right => {
+                                state.emul_x = max_x;
+                                state.emul_y = min_y + pos as f64 * h;
+                            }
+                            Edge::Top => {
+                                state.emul_x = min_x + pos as f64 * w;
+                                state.emul_y = min_y;
+                            }
+                            Edge::Bottom => {
+                                state.emul_x = min_x + pos as f64 * w;
+                                state.emul_y = max_y;
+                            }
+                        }
+                        state.emul_on_entry_barrier = Some(pos);
+                        if state.emul_started_at.elapsed() >= Duration::from_millis(160) {
+                            state.finish_emulation_leave(pos, qh);
+                        }
+                    }
+                    return;
+                }
+                if state.capture.is_some()
                     || state.last_release_at.elapsed() < Duration::from_millis(200)
                 {
                     return;
@@ -946,6 +1088,31 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                         };
                         state.start_capture(edge, pos, serial, qh);
                     }
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if state.emul_active && state.emul_on_entry_barrier.is_some() {
+                    let edge = state.emul_entry_edge;
+                    if let Some(b) = state.barriers.get(&edge) {
+                        let pos = match edge {
+                            Edge::Left | Edge::Right => {
+                                (surface_y / b.height.max(1) as f64).clamp(0.0, 1.0) as f32
+                            }
+                            Edge::Top | Edge::Bottom => {
+                                (surface_x / b.width.max(1) as f64).clamp(0.0, 1.0) as f32
+                            }
+                        };
+                        state.emul_on_entry_barrier = Some(pos);
+                    }
+                }
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                if state.surface_to_edge.get(&surface.id()) == Some(&state.emul_entry_edge) {
+                    state.emul_on_entry_barrier = None;
                 }
             }
             wl_pointer::Event::Button { button, state: st, .. } => {
@@ -1063,6 +1230,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                     }
                 }
             }
+            wl_keyboard::Event::Leave { .. } => {
+                // If compositor takes keyboard focus away from our barrier surface during capture
+                // (e.g. Super shortcut or popup), Wayland won't send Key(Released) for held keys —
+                // flush key-ups immediately so modifiers like Win/Super never stick on remote!
+                if state.capture.is_some() {
+                    state.release_captured_keys_to_remote();
+                    state.capture_mods_depressed = 0;
+                }
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: key_state,
@@ -1075,21 +1251,55 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                     if pressed {
                         state.captured_keys.insert(key);
                         if is_emergency_release(&state.captured_keys) {
-                            state.release_capture(edge, true);
+                            state.release_capture(edge, None, true);
                             let _ = state.event_tx.send(PlatformEvent::EmergencyRelease);
                             return;
                         }
-                    } else {
-                        state.captured_keys.remove(&key);
+                        let _ = state
+                            .event_tx
+                            .send(PlatformEvent::Key { evdev: key, pressed: true });
+                    } else if state.captured_keys.remove(&key) {
+                        let _ = state
+                            .event_tx
+                            .send(PlatformEvent::Key { evdev: key, pressed: false });
                     }
-                    let _ = state
-                        .event_tx
-                        .send(PlatformEvent::Key { evdev: key, pressed });
                 }
             }
-            wl_keyboard::Event::Modifiers { mods_locked, .. } => {
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_locked,
+                ..
+            } => {
                 if !state.emul_active {
                     state.emul_locked_mods = mods_locked;
+                }
+                if state.capture.is_some() {
+                    let prev = state.capture_mods_depressed;
+                    state.capture_mods_depressed = mods_depressed;
+                    // If a compositor shortcut consumed a modifier key's release event (common
+                    // with Hyprland Super+C / Super+V binds), the depressed modifier bit still
+                    // drops 1 -> 0 here: immediately emit the missing key-up to remote!
+                    let dropped = prev & !mods_depressed;
+                    if dropped != 0 {
+                        const MOD_BITS: &[(u32, &[u32])] = &[
+                            (0x01, &[KEY_LEFTSHIFT, KEY_RIGHTSHIFT]),
+                            (0x04, &[KEY_LEFTCTRL, KEY_RIGHTCTRL]),
+                            (0x08, &[KEY_LEFTALT, KEY_RIGHTALT]),
+                            (0x40, &[KEY_LEFTMETA, KEY_RIGHTMETA]),
+                        ];
+                        for &(bit, keys) in MOD_BITS {
+                            if (dropped & bit) != 0 {
+                                for &k in keys {
+                                    if state.captured_keys.remove(&k) {
+                                        let _ = state.event_tx.send(PlatformEvent::Key {
+                                            evdev: k,
+                                            pressed: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1183,17 +1393,17 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                                 state.rebuild_barriers(&qh);
                             }
                         }
-                        PlatformCommand::ReleaseCapture { edge } => {
-                            state.release_capture(edge, true);
+                        PlatformCommand::ReleaseCapture { edge, pos } => {
+                            state.release_capture(edge, pos, true);
                         }
                         PlatformCommand::BeginEmulation { entry_edge, pos } => {
                             state.begin_emulation(entry_edge, pos, &qh);
                         }
                         PlatformCommand::EndEmulation => {
-                            state.end_emulation();
+                            state.end_emulation(&qh);
                         }
                         PlatformCommand::EmulateMouseMove { dx, dy } => {
-                            state.emulate_mouse_move(dx, dy);
+                            state.emulate_mouse_move(dx, dy, &qh);
                         }
                         PlatformCommand::EmulateMouseButton { button, pressed } => {
                             state.emulate_mouse_button(button, pressed);
@@ -1204,13 +1414,13 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                         PlatformCommand::EmulateKey { evdev, pressed } => {
                             state.emulate_key(evdev, pressed, &qh);
                         }
-                        PlatformCommand::ReleaseAllEmulated => {
+                        PlatformCommand::ReleaseAllEmulated { .. } => {
                             state.release_all_emulated();
                         }
                         PlatformCommand::Shutdown => {
                             if let Some(cap) = &state.capture {
                                 let e = cap.edge;
-                                state.release_capture(e, false);
+                                state.release_capture(e, None, false);
                             }
                             state.release_all_emulated();
                             running = false;

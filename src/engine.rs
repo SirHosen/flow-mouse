@@ -10,6 +10,7 @@ use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +179,7 @@ pub fn spawn_engine(
         );
 
         let mut mode = KvmMode::Idle;
+        let mut last_leave_sent_at = Instant::now() - Duration::from_secs(5);
         let mut ui_refresh = tokio::time::interval(std::time::Duration::from_millis(450));
 
         let push_log = |snap: &Arc<Mutex<UiSnapshot>>, msg: String| {
@@ -357,7 +359,7 @@ pub fn spawn_engine(
                                 );
                                 refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             } else {
-                                platform.send(PlatformCommand::ReleaseCapture { edge });
+                                platform.send(PlatformCommand::ReleaseCapture { edge, pos: None });
                             }
                         }
                         PlatformEvent::MouseMove { dx, dy } => {
@@ -388,13 +390,16 @@ pub fn spawn_engine(
                             if let KvmMode::Capturing { peer_instance_id, peer_name, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
                                 net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
                                 net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
+                                last_leave_sent_at = Instant::now();
                                 push_log(&snap_ref, format!("Emergency release from {peer_name}"));
                                 refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
+                            platform.send(PlatformCommand::ReleaseAllEmulated { force_modifiers: true });
                         }
                         PlatformEvent::EmulationEdgeLeave { pos } => {
                             if let KvmMode::Emulating { peer_instance_id, peer_name, .. } = std::mem::replace(&mut mode, KvmMode::Idle) {
                                 net.send_input(&peer_instance_id, WireMessage::Leave { pos });
+                                last_leave_sent_at = Instant::now();
                                 push_log(&snap_ref, format!("Returned cursor to {peer_name}"));
                                 refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                             }
@@ -459,7 +464,7 @@ pub fn spawn_engine(
                                 KvmMode::Capturing { peer_instance_id, edge, .. } if peer_instance_id == &instance_id => {
                                     let e = *edge;
                                     mode = KvmMode::Idle;
-                                    platform.send(PlatformCommand::ReleaseCapture { edge: e });
+                                    platform.send(PlatformCommand::ReleaseCapture { edge: e, pos: None });
                                 }
                                 KvmMode::Emulating { peer_instance_id, .. } if peer_instance_id == &instance_id => {
                                     mode = KvmMode::Idle;
@@ -512,8 +517,9 @@ pub fn spawn_engine(
                                     refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
                                 WireMessage::Enter { edge, pos } => {
-                                    if let KvmMode::Capturing { edge: ce, .. } = mode {
-                                        platform.send(PlatformCommand::ReleaseCapture { edge: ce });
+                                    if let KvmMode::Capturing { peer_instance_id: old_peer, edge: ce, .. } = &mode {
+                                        net.send_input(old_peer, WireMessage::ReleaseAll);
+                                        platform.send(PlatformCommand::ReleaseCapture { edge: *ce, pos: None });
                                     }
                                     let peer_name = net
                                         .connected_peers()
@@ -530,10 +536,11 @@ pub fn spawn_engine(
                                     push_log(&snap_ref, format!("Controlled by {peer_name} ({edge} edge)"));
                                     refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                                 }
-                                WireMessage::Leave { .. } => {
+                                WireMessage::Leave { pos } => {
                                     match std::mem::replace(&mut mode, KvmMode::Idle) {
-                                        KvmMode::Capturing { edge, peer_name, .. } => {
-                                            platform.send(PlatformCommand::ReleaseCapture { edge });
+                                        KvmMode::Capturing { peer_instance_id, edge, peer_name } => {
+                                            net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
+                                            platform.send(PlatformCommand::ReleaseCapture { edge, pos: Some(pos) });
                                             push_log(&snap_ref, format!("Returned from {peer_name}"));
                                         }
                                         KvmMode::Emulating { .. } => {
@@ -546,11 +553,22 @@ pub fn spawn_engine(
                                 WireMessage::MouseMove { dx, dy } => {
                                     if matches!(mode, KvmMode::Emulating { ref peer_instance_id, .. } if peer_instance_id == &instance_id) {
                                         platform.send(PlatformCommand::EmulateMouseMove { dx, dy });
+                                    } else if matches!(mode, KvmMode::Idle)
+                                        && last_leave_sent_at.elapsed() >= Duration::from_millis(300)
+                                    {
+                                        // Self-heal: remote peer is still streaming input while we are Idle.
+                                        last_leave_sent_at = Instant::now();
+                                        net.send_input(&instance_id, WireMessage::Leave { pos: 0.5 });
                                     }
                                 }
                                 WireMessage::MouseButton { button, pressed } => {
                                     if matches!(mode, KvmMode::Emulating { ref peer_instance_id, .. } if peer_instance_id == &instance_id) {
                                         platform.send(PlatformCommand::EmulateMouseButton { button, pressed });
+                                    } else if matches!(mode, KvmMode::Idle)
+                                        && last_leave_sent_at.elapsed() >= Duration::from_millis(300)
+                                    {
+                                        last_leave_sent_at = Instant::now();
+                                        net.send_input(&instance_id, WireMessage::Leave { pos: 0.5 });
                                     }
                                 }
                                 WireMessage::MouseScroll { dx, dy } => {
@@ -561,10 +579,15 @@ pub fn spawn_engine(
                                 WireMessage::Key { evdev, pressed } => {
                                     if matches!(mode, KvmMode::Emulating { ref peer_instance_id, .. } if peer_instance_id == &instance_id) {
                                         platform.send(PlatformCommand::EmulateKey { evdev, pressed });
+                                    } else if matches!(mode, KvmMode::Idle)
+                                        && last_leave_sent_at.elapsed() >= Duration::from_millis(300)
+                                    {
+                                        last_leave_sent_at = Instant::now();
+                                        net.send_input(&instance_id, WireMessage::Leave { pos: 0.5 });
                                     }
                                 }
                                 WireMessage::ReleaseAll => {
-                                    platform.send(PlatformCommand::ReleaseAllEmulated);
+                                    platform.send(PlatformCommand::ReleaseAllEmulated { force_modifiers: false });
                                 }
                                 WireMessage::ClipboardText(text) => {
                                     if config.clipboard_sync {
@@ -703,16 +726,17 @@ pub fn spawn_engine(
                                 KvmMode::Capturing { peer_instance_id, edge, .. } => {
                                     net.send_input(&peer_instance_id, WireMessage::ReleaseAll);
                                     net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
-                                    platform.send(PlatformCommand::ReleaseCapture { edge });
+                                    last_leave_sent_at = Instant::now();
+                                    platform.send(PlatformCommand::ReleaseCapture { edge, pos: None });
                                 }
                                 KvmMode::Emulating { peer_instance_id, .. } => {
                                     net.send_input(&peer_instance_id, WireMessage::Leave { pos: 0.5 });
+                                    last_leave_sent_at = Instant::now();
                                     platform.send(PlatformCommand::EndEmulation);
                                 }
-                                KvmMode::Idle => {
-                                    platform.send(PlatformCommand::ReleaseAllEmulated);
-                                }
+                                KvmMode::Idle => {}
                             }
+                            platform.send(PlatformCommand::ReleaseAllEmulated { force_modifiers: true });
                             refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                         }
                         UiAction::Shutdown => {
