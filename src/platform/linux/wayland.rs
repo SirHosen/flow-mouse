@@ -1384,8 +1384,24 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                 let _ = event_queue.dispatch_pending(&mut state);
                 let _ = conn.flush();
 
-                // Drain pending commands from engine
+                // Drain pending commands from engine, coalescing consecutive relative moves
+                // into a single virtual pointer frame to eliminate jitter bursts.
+                let mut move_dx = 0.0f64;
+                let mut move_dy = 0.0f64;
+                let mut has_move = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
+                    if let PlatformCommand::EmulateMouseMove { dx, dy } = cmd {
+                        move_dx += dx;
+                        move_dy += dy;
+                        has_move = true;
+                        continue;
+                    }
+                    if has_move {
+                        state.emulate_mouse_move(move_dx, move_dy, &qh);
+                        move_dx = 0.0;
+                        move_dy = 0.0;
+                        has_move = false;
+                    }
                     match cmd {
                         PlatformCommand::SetActiveEdges(edges) => {
                             if state.active_edges != edges {
@@ -1402,9 +1418,7 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                         PlatformCommand::EndEmulation => {
                             state.end_emulation(&qh);
                         }
-                        PlatformCommand::EmulateMouseMove { dx, dy } => {
-                            state.emulate_mouse_move(dx, dy, &qh);
-                        }
+                        PlatformCommand::EmulateMouseMove { .. } => {}
                         PlatformCommand::EmulateMouseButton { button, pressed } => {
                             state.emulate_mouse_button(button, pressed);
                         }
@@ -1427,6 +1441,9 @@ pub fn spawn_wayland_backend() -> PlatformHandle {
                             break;
                         }
                     }
+                }
+                if has_move && running {
+                    state.emulate_mouse_move(move_dx, move_dy, &qh);
                 }
 
                 if !running {

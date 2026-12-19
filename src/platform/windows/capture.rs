@@ -9,6 +9,7 @@ use crate::platform::windows::emulate::{
 use crate::platform::{PlatformCommand, PlatformEvent, PlatformHandle};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,6 +19,10 @@ use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetCursor,
@@ -25,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG,
     MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WHEEL_DELTA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
     WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -40,6 +45,10 @@ struct WinHookState {
     event_tx: mpsc::UnboundedSender<PlatformEvent>,
     thread_id: u32,
     trap_hwnd: HWND,
+    raw_input_registered: bool,
+    saw_raw_mouse_move: bool,
+    using_raw_input: bool,
+    trap_ready: bool,
     active_edges: Vec<Edge>,
     capturing_edge: Option<Edge>,
     capture_center: POINT,
@@ -52,12 +61,21 @@ struct WinHookState {
 }
 
 impl WinHookState {
-    fn new(event_tx: mpsc::UnboundedSender<PlatformEvent>, thread_id: u32, trap_hwnd: HWND) -> Self {
+    fn new(
+        event_tx: mpsc::UnboundedSender<PlatformEvent>,
+        thread_id: u32,
+        trap_hwnd: HWND,
+        raw_input_registered: bool,
+    ) -> Self {
         let past = Instant::now() - Duration::from_secs(5);
         Self {
             event_tx,
             thread_id,
             trap_hwnd,
+            raw_input_registered,
+            saw_raw_mouse_move: false,
+            using_raw_input: false,
+            trap_ready: false,
             active_edges: Vec::new(),
             capturing_edge: None,
             capture_center: POINT { x: 0, y: 0 },
@@ -72,15 +90,22 @@ impl WinHookState {
 
     fn show_trap(&mut self) {
         self.last_warp_at = Instant::now();
+        let vs = virtual_screen_bounds();
         if !self.trap_hwnd.is_null() {
-            let x = self.capture_center.x - TRAP_SIZE / 2;
-            let y = self.capture_center.y - TRAP_SIZE / 2;
+            // Clamp the 64x64 invisible cursor-hiding window inside the virtual screen so it
+            // cleanly covers capture_center even right on the screen edge (no center flash!).
+            let max_x = (vs.x + vs.w - TRAP_SIZE).max(vs.x);
+            let max_y = (vs.y + vs.h - TRAP_SIZE).max(vs.y);
+            let wx = (self.capture_center.x - TRAP_SIZE / 2).clamp(vs.x, max_x);
+            let wy = (self.capture_center.y - TRAP_SIZE / 2).clamp(vs.y, max_y);
             unsafe {
+                // Show trap_hwnd BEFORE SetCursorPos so WM_SETCURSOR -> SetCursor(NULL) hides
+                // the cursor immediately with zero visible blink or jump!
                 SetWindowPos(
                     self.trap_hwnd,
                     HWND_TOPMOST,
-                    x,
-                    y,
+                    wx,
+                    wy,
                     TRAP_SIZE,
                     TRAP_SIZE,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -92,6 +117,7 @@ impl WinHookState {
                 SetCursorPos(self.capture_center.x, self.capture_center.y);
             }
         }
+        self.trap_ready = true;
     }
 
     fn hide_trap(&self) {
@@ -104,6 +130,8 @@ impl WinHookState {
 
     fn release_capture(&mut self, edge: Edge, exit_pos: Option<f32>, nudge: bool) {
         if self.capturing_edge.take().is_some() {
+            self.using_raw_input = false;
+            self.trap_ready = false;
             self.captured_keys.clear();
             self.last_release_at = Instant::now();
             self.hide_trap();
@@ -139,8 +167,11 @@ thread_local! {
     static HOOK_STATE: RefCell<Option<WinHookState>> = const { RefCell::new(None) };
 }
 
-/// Topmost nearly-invisible window (alpha=1/255) that hides the Windows cursor cleanly via
-/// `WM_SETCURSOR -> SetCursor(NULL)` ONLY while input is captured — never mutating system cursors.
+/// Topmost nearly-invisible window (alpha=1/255) that:
+/// 1. Hides the Windows cursor right at the exit edge via `WM_SETCURSOR -> SetCursor(NULL)`
+///    without ever mutating system cursors or flashing the cursor to the center of the screen.
+/// 2. Receives unaccelerated hardware mouse deltas via `WM_INPUT` (Raw Input `RIDEV_INPUTSINK`)
+///    for silky-smooth, zero-stutter remote pointer motion.
 unsafe extern "system" fn trap_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -151,7 +182,67 @@ unsafe extern "system" fn trap_wnd_proc(
         SetCursor(null_mut());
         return 1;
     }
+    if msg == WM_INPUT {
+        let need_read = HOOK_STATE.with(|cell| {
+            cell.borrow().as_ref().is_some_and(|st| {
+                !st.saw_raw_mouse_move
+                    || (st.capturing_edge.is_some() && st.using_raw_input && !st.emulator.active)
+            })
+        });
+        if need_read {
+            let mut size: u32 = 0;
+            let hdr_size = size_of::<RAWINPUTHEADER>() as u32;
+            let hraw = lparam as HRAWINPUT;
+            let res = GetRawInputData(hraw, RID_INPUT, null_mut(), &mut size, hdr_size);
+            if res == 0 && size > 0 && (size as usize) <= size_of::<RAWINPUT>() {
+                let mut raw: RAWINPUT = std::mem::zeroed();
+                let read = GetRawInputData(
+                    hraw,
+                    RID_INPUT,
+                    &mut raw as *mut RAWINPUT as *mut c_void,
+                    &mut size,
+                    hdr_size,
+                );
+                if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                    let mouse = raw.data.mouse;
+                    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0
+                        && mouse.ulExtraInformation != (INJECTED_EXTRA_INFO as u32)
+                        && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                    {
+                        HOOK_STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.saw_raw_mouse_move = true;
+                                if st.capturing_edge.is_some()
+                                    && st.using_raw_input
+                                    && !st.emulator.active
+                                {
+                                    let _ = st.event_tx.send(PlatformEvent::MouseMove {
+                                        dx: mouse.lLastX as f64,
+                                        dy: mouse.lLastY as f64,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn register_raw_mouse(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
 fn create_cursor_trap_window() -> HWND {
@@ -232,22 +323,37 @@ unsafe extern "system" fn mouse_hook_proc(
                                 ((ms.pt.x - vs.x) as f32 / vs.w.max(1) as f32).clamp(0.0, 1.0)
                             }
                         };
-                        let center = POINT {
-                            x: vs.x + vs.w / 2,
-                            y: vs.y + vs.h / 2,
+                        let use_raw = st.raw_input_registered && st.saw_raw_mouse_move;
+                        let anchor = if use_raw {
+                            // Keep cursor parked right where it exited the screen edge so it
+                            // NEVER jumps or flashes to the center of the monitor!
+                            let mut cur = ms.pt;
+                            unsafe {
+                                GetCursorPos(&mut cur);
+                            }
+                            POINT {
+                                x: cur.x.clamp(vs.x, vs.x + vs.w - 1),
+                                y: cur.y.clamp(vs.y, vs.y + vs.h - 1),
+                            }
+                        } else {
+                            POINT {
+                                x: vs.x + vs.w / 2,
+                                y: vs.y + vs.h / 2,
+                            }
                         };
-                        st.capture_center = center;
+                        st.capture_center = anchor;
                         st.capture_entry_pos = pos;
+                        st.using_raw_input = use_raw;
+                        st.trap_ready = false;
                         let now = Instant::now();
                         st.capture_started_at = now;
                         st.last_warp_at = now;
                         st.capturing_edge = Some(edge);
                         st.captured_keys.clear();
-                        // Immediately show invisible trap window & warp via message loop so the
-                        // cursor vanishes completely instead of sitting visibly mid-screen.
-                        unsafe {
-                            SetCursorPos(center.x, center.y);
-                            if st.thread_id != 0 {
+                        // Never call SetCursorPos before trap_hwnd is visible — WM_CAPTURE_UI
+                        // shows trap_hwnd FIRST and then confirms the cursor inside it cleanly.
+                        if st.thread_id != 0 {
+                            unsafe {
                                 PostThreadMessageW(st.thread_id, WM_CAPTURE_UI, 1, 0);
                             }
                         }
@@ -263,8 +369,12 @@ unsafe extern "system" fn mouse_hook_proc(
             // Actively capturing: forward relative motion and swallow!
             match msg {
                 WM_MOUSEMOVE => {
-                    // Measure delta against the REAL current OS cursor position rather than
-                    // assuming SetCursorPos(capture_center) always succeeded or never drifted.
+                    // When Raw Input is active, WM_INPUT delivers pure hardware mouse deltas;
+                    // WH_MOUSE_LL simply freezes the cursor invisibly at the exit edge.
+                    if st.using_raw_input || !st.trap_ready {
+                        return true;
+                    }
+                    // Fallback for devices that don't emit WM_INPUT (e.g. RDP/pen):
                     let mut cur = st.capture_center;
                     unsafe {
                         GetCursorPos(&mut cur);
@@ -279,8 +389,6 @@ unsafe extern "system" fn mouse_hook_proc(
                             SetCursorPos(st.capture_center.x, st.capture_center.y);
                         }
                     }
-                    // Drop any stale pre-warp queued packet right after warping to center so
-                    // we never shoot the remote cursor -960px into the opposite wall.
                     if (st.capture_started_at.elapsed() < Duration::from_millis(80)
                         || st.last_warp_at.elapsed() < Duration::from_millis(60))
                         && (dx.abs() > 250.0 || dy.abs() > 250.0)
@@ -525,9 +633,15 @@ pub fn spawn_windows_backend() -> PlatformHandle {
             thread_id.store(tid, Ordering::SeqCst);
 
             let trap_hwnd = create_cursor_trap_window();
+            let raw_ok = register_raw_mouse(trap_hwnd);
 
             HOOK_STATE.with(|cell| {
-                *cell.borrow_mut() = Some(WinHookState::new(event_tx.clone(), tid, trap_hwnd));
+                *cell.borrow_mut() = Some(WinHookState::new(
+                    event_tx.clone(),
+                    tid,
+                    trap_hwnd,
+                    raw_ok,
+                ));
             });
 
             let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -543,8 +657,13 @@ pub fn spawn_windows_backend() -> PlatformHandle {
                         .into(),
                 ));
             } else {
+                let mode_str = if raw_ok {
+                    "Raw Input + SendInput"
+                } else {
+                    "LL hooks + SendInput"
+                };
                 let _ = event_tx.send(PlatformEvent::Status(format!(
-                    "Windows input ready ({}x{}, SendInput + LL hooks)",
+                    "Windows input ready ({}x{}, {mode_str})",
                     vs.w, vs.h
                 )));
             }

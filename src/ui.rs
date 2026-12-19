@@ -4,7 +4,15 @@ use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuiExitAction {
+    Quit,
+    SwitchToBackground,
+}
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 const ICON_SIZE: usize = 64;
@@ -25,6 +33,9 @@ const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 
 pub struct LanFlowApp {
     engine: EngineHandle,
+    cached_snap: UiSnapshot,
+    cached_rev: u64,
+    switch_to_bg: Arc<AtomicBool>,
     logo_tex: Option<TextureHandle>,
     show_settings: bool,
     show_manual_ip: bool,
@@ -38,7 +49,11 @@ pub struct LanFlowApp {
 }
 
 impl LanFlowApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, engine: EngineHandle) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        engine: EngineHandle,
+        switch_to_bg: Arc<AtomicBool>,
+    ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_DARK;
         visuals.window_fill = SURFACE;
@@ -57,6 +72,9 @@ impl LanFlowApp {
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
         cc.egui_ctx.set_visuals(visuals);
 
+        let ctx_wake = cc.egui_ctx.clone();
+        engine.set_ui_waker(move || ctx_wake.request_repaint());
+
         let logo_tex = if ICON_RGBA.len() == ICON_SIZE * ICON_SIZE * 4 {
             let img = ColorImage::from_rgba_unmultiplied([ICON_SIZE, ICON_SIZE], ICON_RGBA);
             Some(
@@ -67,14 +85,20 @@ impl LanFlowApp {
             None
         };
 
-        let snap = engine.snapshot.lock().unwrap().clone();
+        let cached_rev = engine.snapshot_rev.load(Ordering::Relaxed);
+        let cached_snap = engine.snapshot.lock().unwrap().clone();
+        let port_input = cached_snap.config.port.to_string();
+        let secret_input = cached_snap.config.secret.clone();
         Self {
             engine,
+            cached_snap,
+            cached_rev,
+            switch_to_bg,
             logo_tex,
             show_settings: false,
             show_manual_ip: false,
-            port_input: snap.config.port.to_string(),
-            secret_input: snap.config.secret.clone(),
+            port_input,
+            secret_input,
             show_secret: false,
             manual_host: String::new(),
             manual_port: DEFAULT_PORT.to_string(),
@@ -162,11 +186,28 @@ impl LanFlowApp {
                 if ui
                     .add(
                         egui::Button::new(RichText::new(settings_label).size(12.0))
-                            .min_size(Vec2::new(66.0, 28.0)),
+                            .min_size(Vec2::new(62.0, 28.0)),
                     )
                     .clicked()
                 {
                     self.show_settings = !self.show_settings;
+                }
+
+                let bg_tip = if cfg!(target_os = "windows") {
+                    "Hide window to System Tray (~6 MB RAM, zero GPU). Click tray icon to reopen."
+                } else {
+                    "Close GPU window & keep running in background (~6 MB RAM). Open LAN Flow again anytime to show UI."
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Hide").size(12.0))
+                            .min_size(Vec2::new(48.0, 28.0)),
+                    )
+                    .on_hover_text(bg_tip)
+                    .clicked()
+                {
+                    self.switch_to_bg.store(true, Ordering::SeqCst);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
                 if !matches!(snap.mode, KvmMode::Idle) {
@@ -1071,12 +1112,18 @@ impl LanFlowApp {
 
 impl eframe::App for LanFlowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Only schedule periodic refreshes when not minimized to keep idle footprint minimal.
+        // Event-driven updates via EngineHandle::set_ui_waker; gentle 2s tick only when visible
+        // to refresh relative timestamps ("Xs ago") while keeping idle CPU near 0%.
         if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
 
-        let snap = self.engine.snapshot.lock().unwrap().clone();
+        let rev = self.engine.snapshot_rev.load(Ordering::Relaxed);
+        if rev != self.cached_rev {
+            self.cached_snap = self.engine.snapshot.lock().unwrap().clone();
+            self.cached_rev = rev;
+        }
+        let snap = self.cached_snap.clone();
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_DARK).inner_margin(Margin::same(16)))
@@ -1100,7 +1147,7 @@ impl eframe::App for LanFlowApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new(
-                                "Stuck cursor? Press Ctrl + Alt + Backspace  or  Ctrl + Shift + F12",
+                                "Tip: Click 'Hide' to run ultra-light in background (~6 MB RAM, zero GPU)",
                             )
                             .size(11.0)
                             .color(TEXT_MUTED),
@@ -1126,7 +1173,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn run_gui(engine: EngineHandle) -> Result<(), eframe::Error> {
+pub fn run_gui(engine: EngineHandle) -> Result<GuiExitAction, eframe::Error> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("LAN Flow")
         .with_inner_size(Vec2::new(470.0, 580.0))
@@ -1140,8 +1187,16 @@ pub fn run_gui(engine: EngineHandle) -> Result<(), eframe::Error> {
         });
     }
 
+    let switch_to_bg = Arc::new(AtomicBool::new(false));
+    let switch_clone = switch_to_bg.clone();
+
     let options = eframe::NativeOptions {
         viewport,
+        // Disable 4x MSAA & depth/stencil buffers to shrink GPU framebuffer RAM ~4x
+        // (egui already anti-aliases all shapes and text cleanly in tessellation).
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         // Disable EGL VSync on Linux Wayland so off-workspace/occluded windows
         // never block inside eglSwapBuffers waiting for compositor frame callbacks
         // (prevents Hyprland "Application Not Responding" dialogs).
@@ -1151,6 +1206,12 @@ pub fn run_gui(engine: EngineHandle) -> Result<(), eframe::Error> {
     eframe::run_native(
         "LAN Flow",
         options,
-        Box::new(|cc| Ok(Box::new(LanFlowApp::new(cc, engine)))),
-    )
+        Box::new(move |cc| Ok(Box::new(LanFlowApp::new(cc, engine, switch_clone)))),
+    )?;
+
+    if switch_to_bg.load(Ordering::SeqCst) {
+        Ok(GuiExitAction::SwitchToBackground)
+    } else {
+        Ok(GuiExitAction::Quit)
+    }
 }

@@ -9,6 +9,7 @@ use crate::protocol::{PeerInfo, WireMessage};
 use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -85,9 +86,19 @@ pub enum UiAction {
     Shutdown,
 }
 
+type UiWaker = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
 pub struct EngineHandle {
     pub snapshot: Arc<Mutex<UiSnapshot>>,
+    pub snapshot_rev: Arc<AtomicU64>,
     pub action_tx: mpsc::UnboundedSender<UiAction>,
+    ui_waker: UiWaker,
+}
+
+impl EngineHandle {
+    pub fn set_ui_waker<F: Fn() + Send + Sync + 'static>(&self, waker: F) {
+        *self.ui_waker.lock().unwrap() = Some(Box::new(waker));
+    }
 }
 
 fn generate_instance_id() -> String {
@@ -133,12 +144,49 @@ pub fn spawn_engine(
         listen_error: None,
         edge_links: HashMap::new(),
         peer_errors: HashMap::new(),
-        logs: VecDeque::with_capacity(120),
+        logs: VecDeque::with_capacity(64),
         next_log_seq: 0,
     }));
 
+    let snapshot_rev = Arc::new(AtomicU64::new(1));
+    let ui_waker: UiWaker = Arc::new(Mutex::new(None));
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<UiAction>();
     let snap_ref = snapshot.clone();
+    let rev_ref = snapshot_rev.clone();
+    let waker_ref = ui_waker.clone();
+
+    // Refresh local LAN IP off the hot input-relay task (avoids blocking Windows DNS/getaddrinfo
+    // stalls every 450ms that previously caused visible cursor stutter).
+    {
+        let ip_snap = snapshot.clone();
+        let ip_rev = snapshot_rev.clone();
+        let ip_waker = ui_waker.clone();
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Ok(Some(ip)) = tokio::task::spawn_blocking(detect_local_ipv4).await {
+                    let ip_str = ip.to_string();
+                    let changed = {
+                        let mut s = ip_snap.lock().unwrap();
+                        if s.local_ip != ip_str {
+                            s.local_ip = ip_str;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        ip_rev.fetch_add(1, Ordering::Relaxed);
+                        if let Some(w) = ip_waker.lock().unwrap().as_ref() {
+                            w();
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     rt.spawn(async move {
         let mut config = initial_config;
@@ -180,17 +228,25 @@ pub fn spawn_engine(
 
         let mut mode = KvmMode::Idle;
         let mut last_leave_sent_at = Instant::now() - Duration::from_secs(5);
-        let mut ui_refresh = tokio::time::interval(std::time::Duration::from_millis(450));
+        let mut ui_refresh = tokio::time::interval(std::time::Duration::from_millis(1200));
+
+        let notify_ui = |rev: &Arc<AtomicU64>, waker: &UiWaker| {
+            rev.fetch_add(1, Ordering::Relaxed);
+            if let Some(w) = waker.lock().unwrap().as_ref() {
+                w();
+            }
+        };
 
         let push_log = |snap: &Arc<Mutex<UiSnapshot>>, msg: String| {
             let line = format!("[{}] {}", timestamp_hms(), msg);
             let mut s = snap.lock().unwrap();
-            if s.logs.len() >= 100 {
+            if s.logs.len() >= 60 {
                 s.logs.pop_front();
             }
             let seq = s.next_log_seq;
             s.next_log_seq += 1;
             s.logs.push_back((seq, line));
+            notify_ui(&rev_ref, &waker_ref);
         };
 
         let find_connected_peer_for_edge = |cfg: &AppConfig,
@@ -323,6 +379,8 @@ pub fn spawn_engine(
             s.edge_links = edge_links;
             s.discovered = dlist;
             s.discovery_status = dstat;
+            drop(s);
+            notify_ui(&rev_ref, &waker_ref);
         };
 
         push_log(
@@ -333,10 +391,10 @@ pub fn spawn_engine(
         loop {
             tokio::select! {
                 _ = ui_refresh.tick() => {
-                    if let Some(ip) = detect_local_ipv4() {
-                        snap_ref.lock().unwrap().local_ip = ip.to_string();
+                    // Never burn cycles cloning UI snapshots while actively relaying mouse/keyboard.
+                    if matches!(mode, KvmMode::Idle) {
+                        refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                     }
-                    refresh_snapshot(&snap_ref, &config, &mode, &net, &auto_edges, &discovered_map, &discovery_status);
                 }
 
                 Some(ev) = platform.event_rx.recv() => {
@@ -752,7 +810,9 @@ pub fn spawn_engine(
 
     EngineHandle {
         snapshot,
+        snapshot_rev,
         action_tx,
+        ui_waker,
     }
 }
 

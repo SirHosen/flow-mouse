@@ -5,7 +5,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"LFLW";
 pub const PROBE_MAGIC: &[u8; 4] = b"LFPB";
@@ -119,10 +119,11 @@ async fn read_plain_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Ve
 }
 
 pub struct EncryptedReader<R> {
-    inner: R,
+    inner: BufReader<R>,
     cipher: Aes256Gcm,
     direction: u8,
     counter: u64,
+    read_buf: Vec<u8>,
 }
 
 pub struct EncryptedWriter<W> {
@@ -130,9 +131,23 @@ pub struct EncryptedWriter<W> {
     cipher: Aes256Gcm,
     direction: u8,
     counter: u64,
+    plain_buf: Vec<u8>,
+    frame_buf: Vec<u8>,
 }
 
+const SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
+
 impl<R: AsyncRead + Unpin> EncryptedReader<R> {
+    fn new(inner: R, cipher: Aes256Gcm, direction: u8) -> Self {
+        Self {
+            inner: BufReader::with_capacity(8192, inner),
+            cipher,
+            direction,
+            counter: 0,
+            read_buf: Vec::with_capacity(256),
+        }
+    }
+
     pub async fn recv(&mut self) -> io::Result<WireMessage> {
         let mut len_buf = [0u8; 4];
         self.inner.read_exact(&mut len_buf).await?;
@@ -143,15 +158,20 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
                 format!("invalid encrypted frame length: {len}"),
             ));
         }
-        let mut ciphertext = vec![0u8; len];
-        self.inner.read_exact(&mut ciphertext).await?;
+        self.read_buf.resize(len, 0);
+        self.inner.read_exact(&mut self.read_buf).await?;
 
         let nonce_bytes = make_nonce(self.direction, self.counter);
         self.counter = self.counter.wrapping_add(1);
         let plaintext = self
             .cipher
-            .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+            .decrypt(Nonce::from_slice(&nonce_bytes), self.read_buf.as_slice())
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "AEAD decrypt failed"))?;
+
+        // Reclaim large buffer memory right after big clipboard PNG transfers.
+        if self.read_buf.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.read_buf = Vec::with_capacity(256);
+        }
 
         bincode::deserialize(&plaintext)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -159,14 +179,26 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
 }
 
 impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
+    fn new(inner: W, cipher: Aes256Gcm, direction: u8) -> Self {
+        Self {
+            inner,
+            cipher,
+            direction,
+            counter: 0,
+            plain_buf: Vec::with_capacity(128),
+            frame_buf: Vec::with_capacity(256),
+        }
+    }
+
     pub async fn send(&mut self, msg: &WireMessage) -> io::Result<()> {
-        let plaintext = bincode::serialize(msg)
+        self.plain_buf.clear();
+        bincode::serialize_into(&mut self.plain_buf, msg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let nonce_bytes = make_nonce(self.direction, self.counter);
         self.counter = self.counter.wrapping_add(1);
         let ciphertext = self
             .cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+            .encrypt(Nonce::from_slice(&nonce_bytes), self.plain_buf.as_slice())
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "AEAD encrypt failed"))?;
 
         if ciphertext.len() > MAX_FRAME_LEN {
@@ -175,10 +207,22 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
                 "frame exceeds MAX_FRAME_LEN",
             ));
         }
-        self.inner
-            .write_all(&(ciphertext.len() as u32).to_be_bytes())
-            .await?;
-        self.inner.write_all(&ciphertext).await?;
+        // Pack [4-byte length][ciphertext] into one contiguous buffer so TCP_NODELAY sends
+        // a single Wi-Fi packet per message instead of two fragmented packets.
+        self.frame_buf.clear();
+        self.frame_buf.reserve(4 + ciphertext.len());
+        self.frame_buf
+            .extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
+        self.frame_buf.extend_from_slice(&ciphertext);
+
+        let res = self.inner.write_all(&self.frame_buf).await;
+        if self.plain_buf.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.plain_buf = Vec::with_capacity(128);
+        }
+        if self.frame_buf.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.frame_buf = Vec::with_capacity(256);
+        }
+        res?;
         self.inner.flush().await
     }
 }
@@ -249,18 +293,8 @@ where
 
     Ok((
         srv.peer_info,
-        EncryptedReader {
-            inner: read_half,
-            cipher: Aes256Gcm::new(key),
-            direction: 0x02, // server -> client
-            counter: 0,
-        },
-        EncryptedWriter {
-            inner: write_half,
-            cipher: Aes256Gcm::new(key),
-            direction: 0x01, // client -> server
-            counter: 0,
-        },
+        EncryptedReader::new(read_half, Aes256Gcm::new(key), 0x02), // server -> client
+        EncryptedWriter::new(write_half, Aes256Gcm::new(key), 0x01), // client -> server
     ))
 }
 
@@ -361,18 +395,8 @@ where
     Ok((
         cli.stream_kind,
         cli.peer_info,
-        EncryptedReader {
-            inner: read_half,
-            cipher: Aes256Gcm::new(key),
-            direction: 0x01, // client -> server
-            counter: 0,
-        },
-        EncryptedWriter {
-            inner: write_half,
-            cipher: Aes256Gcm::new(key),
-            direction: 0x02, // server -> client
-            counter: 0,
-        },
+        EncryptedReader::new(read_half, Aes256Gcm::new(key), 0x01), // client -> server
+        EncryptedWriter::new(write_half, Aes256Gcm::new(key), 0x02), // server -> client
     ))
 }
 

@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod clipboard;
 pub mod emulate;
+pub mod tray;
 
 use crate::platform::PlatformHandle;
 

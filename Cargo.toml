@@ -1,6 +1,6 @@
 [package]
 name = "lan-flow"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Lightweight, ultra-fast Rust Software KVM (mouse, keyboard, and clipboard sync) for Linux Wayland and Windows"
 license = "MIT"
@@ -38,7 +38,9 @@ png = "0.17"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

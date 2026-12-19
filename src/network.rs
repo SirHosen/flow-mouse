@@ -493,38 +493,87 @@ impl NetworkManager {
 
         let _ = self.event_tx.send(NetEvent::PeerConnected(conn_info));
 
-        // Writer task with mouse-move coalescing so congested WiFi never queues stale motion!
+        // Writer task with zero-latency 250 Hz (4ms) mouse-move coalescing so high-polling-rate
+        // mice (500-1000 Hz) never flood Wi-Fi TX queues while clicks/keys always flush immediately.
         let write_task = tokio::spawn(async move {
-            while let Some(first) = input_rx.recv().await {
-                let msg = match first {
-                    WireMessage::MouseMove { mut dx, mut dy } => {
-                        let mut next_non_move = None;
-                        while let Ok(more) = input_rx.try_recv() {
-                            match more {
-                                WireMessage::MouseMove { dx: mdx, dy: mdy } => {
-                                    dx += mdx;
-                                    dy += mdy;
-                                }
-                                other => {
-                                    next_non_move = Some(other);
-                                    break;
-                                }
+            const MIN_MOVE_INTERVAL: Duration = Duration::from_millis(4);
+            let mut last_move_sent = Instant::now() - MIN_MOVE_INTERVAL;
+            let mut pending_dx = 0.0f64;
+            let mut pending_dy = 0.0f64;
+            let mut has_pending_move = false;
+
+            loop {
+                let next_msg = if has_pending_move {
+                    let wait = MIN_MOVE_INTERVAL.saturating_sub(last_move_sent.elapsed());
+                    if wait.is_zero() {
+                        None
+                    } else {
+                        match tokio::time::timeout(wait, input_rx.recv()).await {
+                            Ok(Some(m)) => Some(m),
+                            Ok(None) => break,
+                            Err(_) => None,
+                        }
+                    }
+                } else {
+                    match input_rx.recv().await {
+                        Some(m) => Some(m),
+                        None => break,
+                    }
+                };
+
+                let mut immediate_non_move = None;
+                if let Some(m) = next_msg {
+                    match m {
+                        WireMessage::MouseMove { dx, dy } => {
+                            pending_dx += dx;
+                            pending_dy += dy;
+                            has_pending_move = true;
+                        }
+                        other => {
+                            immediate_non_move = Some(other);
+                        }
+                    }
+                }
+
+                // Drain any already-queued moves without blocking.
+                if immediate_non_move.is_none() {
+                    while let Ok(more) = input_rx.try_recv() {
+                        match more {
+                            WireMessage::MouseMove { dx, dy } => {
+                                pending_dx += dx;
+                                pending_dy += dy;
+                                has_pending_move = true;
                             }
-                        }
-                        if writer.send(&WireMessage::MouseMove { dx, dy }).await.is_err() {
-                            break;
-                        }
-                        if let Some(other) = next_non_move {
-                            if writer.send(&other).await.is_err() {
+                            other => {
+                                immediate_non_move = Some(other);
                                 break;
                             }
                         }
-                        continue;
                     }
-                    other => other,
-                };
-                if writer.send(&msg).await.is_err() {
-                    break;
+                }
+
+                // Flush pending mouse motion immediately if a non-move event arrived OR if 4ms elapsed.
+                let flush_move = has_pending_move
+                    && (immediate_non_move.is_some()
+                        || last_move_sent.elapsed() >= MIN_MOVE_INTERVAL);
+                if flush_move {
+                    let dx = pending_dx;
+                    let dy = pending_dy;
+                    pending_dx = 0.0;
+                    pending_dy = 0.0;
+                    has_pending_move = false;
+                    if dx != 0.0 || dy != 0.0 {
+                        if writer.send(&WireMessage::MouseMove { dx, dy }).await.is_err() {
+                            break;
+                        }
+                        last_move_sent = Instant::now();
+                    }
+                }
+
+                if let Some(other) = immediate_non_move {
+                    if writer.send(&other).await.is_err() {
+                        break;
+                    }
                 }
             }
         });
