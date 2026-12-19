@@ -696,17 +696,30 @@ pub async fn resolve_host_smart(host: &str, port: u16) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
     use crate::config::Edge;
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+
+    fn alloc_unique_test_port() -> u16 {
+        static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+        let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = used.lock().unwrap();
+        let mut held = Vec::new();
+        loop {
+            let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            if guard.insert(port) {
+                drop(l);
+                drop(held);
+                return port;
+            }
+            held.push(l);
+        }
+    }
 
     #[tokio::test]
     async fn full_tcp_dual_stream_input_and_clipboard_sync() {
-        let port_a = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let port_b = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port_a = alloc_unique_test_port();
+        let port_b = alloc_unique_test_port();
 
         let info_a = PeerInfo {
             instance_id: "node-a".into(),
@@ -822,10 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_listener_answers_lfpb_discovery_probe() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = alloc_unique_test_port();
         let info = PeerInfo {
             instance_id: "probe-srv".into(),
             hostname: "omarchy".into(),

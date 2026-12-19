@@ -30,7 +30,9 @@ pub const KEY_LEFTCTRL: u32 = 29;
 pub const KEY_LEFTSHIFT: u32 = 42;
 pub const KEY_RIGHTSHIFT: u32 = 54;
 pub const KEY_LEFTALT: u32 = 56;
+#[allow(dead_code)]
 pub const KEY_CAPSLOCK: u32 = 58;
+#[allow(dead_code)]
 pub const KEY_NUMLOCK: u32 = 69;
 pub const KEY_F12: u32 = 88;
 pub const KEY_RIGHTCTRL: u32 = 97;
